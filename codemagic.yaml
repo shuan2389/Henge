@@ -87,6 +87,7 @@ workflows:
         script: |
           set +e
           cd "$CM_BUILD_DIR/ios"
+          mkdir -p build
           xcodegen generate >/dev/null
           OV="$CM_BUILD_DIR/core/sdk-overlay.yaml"
           SW=""
@@ -97,7 +98,8 @@ workflows:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             OTHER_SWIFT_FLAGS="$SW" build > build/diag.log 2>&1
           echo "=== iOS 17+ API uses (unique) ==="
-          grep -oE "^[^:]+:[0-9]+:[0-9]+: error: '[^']+' is only available in iOS 1[7-9][^ ]*" build/diag.log | sort -u | head -200 || true
+          grep -E "error: " build/diag.log | grep "is only available in iOS" \
+            | sed -E 's|^/Users/builder/clone/||' | sort -u | head -200 || true
           echo "=== any other errors (unique) ==="
           grep -oE "^[^:]+:[0-9]+:[0-9]+: error: .*" build/diag.log | grep -v "is only available in iOS" | sort -u | head -40 || true
           echo "=== counts ==="
