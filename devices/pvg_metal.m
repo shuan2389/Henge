@@ -490,11 +490,12 @@ static const HvMetallibTarget *hv_pvg_relabel_target(void) {
     if (start_stage < 0) { /* HV_PVG_RELABEL=N (testing): every library relabelled at stage N from the start */
         const char *f = getenv("HV_PVG_RELABEL");
         start_stage = f && atoi(f) >= 1 && atoi(f) <= 3 ? atoi(f) : 0;
-        /* iOS 16: stage 2 alone is not enough. It makes the library load, but each function keeps the bitcode's
-           own air.version 2.6 and air.language_version 3.1, so every pipeline is still refused ("deployment
-           target 0x00020006 ... this OS 0x00020005", "language version 3.1 ... incompatible") and the screen
-           stays black with only the cursor. Go straight to stage 3, which lowers those too. */
-        if (!start_stage && target != &hv_metallib_ios17) start_stage = 3;
+        /* iOS 16 as iOS 17: stage 2 (the triple, and the library's own header, which the relabel sets to AIR 2.5
+           and Metal 3.0 — what its Metal checks a function's deployment target against). Stage 3, which lowers
+           the bitcode's own air.version too, is the fallback: claiming a version older than the code makes the
+           compiler upgrade code that is already newer, and iOS 16's answers "Compiler encountered an internal
+           error" for the screen's compositor (pipeline 14), leaving no frames at all. */
+        if (!start_stage && target != &hv_metallib_ios17) start_stage = 2;
     }
     NSError *err = nil, *first_err = nil;
     id<MTLLibrary> library = nil;

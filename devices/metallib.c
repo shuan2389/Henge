@@ -522,6 +522,13 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
     *why = NULL;
     if (len < 88 || memcmp(buf, "MTLB", 4) != 0 || rd16(buf + 6) != 2) return -1;
     if (rd64(buf + 16) > len) return -1;
+    if (stage == 2 && t->os_major < 17) { /* said once: which parts are rewritten for an older iOS */
+        static int said;
+        if (!said) said = 1, fprintf(stderr, "hengevm: pvg-metal: relabelled for iOS %u at stage 2: triple and header "
+                                              "(AIR %u.%u, Metal %u.%u), the module's own versions kept\n",
+                                     (unsigned)t->os_major, (unsigned)t->air_major, (unsigned)t->air_minor,
+                                     (unsigned)t->lang_major, (unsigned)t->lang_minor);
+    }
     int changed = 0;
     if (rd16(buf + 4) != t->platform) wr16(buf + 4, t->platform), changed++;
     if (rd16(buf + 8) > t->file_minor) wr16(buf + 8, t->file_minor), changed++;
