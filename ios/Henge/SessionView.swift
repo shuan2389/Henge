@@ -353,7 +353,7 @@ struct SessionView: View {
             if let text = texts.first { Sharing.paste(text) }
         }
         .labelStyle(.iconOnly)
-        .buttonBorderShape(.circle)
+        .buttonBorderShape(.hengeCircle)
         .tint(Desk.raised)
     }
 
