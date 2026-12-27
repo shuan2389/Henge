@@ -119,17 +119,18 @@ jobs:
         working-directory: Henge
         run: |
           set -x
-          xcodebuild -version || true
-          xcode-select -p || true
-          ls /Applications | grep -i xcode || true
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=$SDK"
-          sed -n '1,30p' "$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURL.h" || true
-          LOG=ios/build/DerivedData.buildlog
-          echo "=== buildlog head ==="
-          sed -n '1,40p' "$LOG" || true
-          echo "=== NSURLHandle context ==="
-          grep -n -B12 -A6 "NSURLHandle" "$LOG" | head -160 || true
+          pwd
+          ls -la ios 2>&1 | head -20
+          ls -la ios/build 2>&1 | head -20
+          LOG=$(ls ios/build/*.buildlog 2>/dev/null | head -1)
+          echo "LOG=$LOG"
+          if [ -n "$LOG" ]; then
+            wc -l "$LOG"
+            echo "=== all error lines ==="
+            grep -n "error:" "$LOG" | sort -u | head -40
+            echo "=== tail 80 ==="
+            tail -80 "$LOG"
+          fi
 
       - name: Package Henge.tipa
         working-directory: Henge
