@@ -108,6 +108,23 @@ jobs:
           path: /Users/runner/Desktop/Henge.ipa
           if-no-files-found: error
 
+      - name: Diagnose the packaging failure
+        if: failure()
+        working-directory: Henge
+        run: |
+          set -x
+          xcodebuild -version || true
+          xcode-select -p || true
+          ls /Applications | grep -i xcode || true
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          sed -n '1,30p' "$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURL.h" || true
+          LOG=ios/build/DerivedData.buildlog
+          echo "=== buildlog head ==="
+          sed -n '1,40p' "$LOG" || true
+          echo "=== NSURLHandle context ==="
+          grep -n -B12 -A6 "NSURLHandle" "$LOG" | head -160 || true
+
       - name: Package Henge.tipa
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh --trollstore
