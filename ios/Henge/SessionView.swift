@@ -207,6 +207,7 @@ struct SessionView: View {
             VolumeClicks.shared.stop()
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+        .onAppear { HengeLog.log("session", "session view appeared for \(mac.name)") }
         .task(id: bootAttempt) { await run() }
         .task { await Sharing.followMacClipboard() }
     }
@@ -569,6 +570,7 @@ struct SessionView: View {
     }
 
     private func run() async {
+        HengeLog.log("session", "run: entered (vm state \(henge_vm_state()))")
         error = nil
         state = 0
         userCode = false
@@ -587,7 +589,9 @@ struct SessionView: View {
         }
         guard !Task.isCancelled else { return }
         UIApplication.shared.isIdleTimerDisabled = true
+        HengeLog.log("session", "run: idle timer off")
         HardwareMouse.shared.start()
+        HengeLog.log("session", "run: hardware mouse started")
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {
@@ -634,7 +638,9 @@ struct SessionView: View {
         }
         InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
         if rc != 0 {
+            HengeLog.log("session", "run: booting \(mac.name) -- rom \(mac.rom.path), disk \(mac.disk.path), ram \(ram) MB, \(cpus) cpus")
             rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            HengeLog.log("session", "run: henge_vm_boot returned \(rc)")
         }
         if rc != 0 {
             error = String(cString: buffer)
