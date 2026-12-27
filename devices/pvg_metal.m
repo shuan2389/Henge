@@ -490,12 +490,12 @@ static const HvMetallibTarget *hv_pvg_relabel_target(void) {
     if (start_stage < 0) { /* HV_PVG_RELABEL=N (testing): every library relabelled at stage N from the start */
         const char *f = getenv("HV_PVG_RELABEL");
         start_stage = f && atoi(f) >= 1 && atoi(f) <= 3 ? atoi(f) : 0;
-        /* iOS 16 as iOS 17: stage 2 (the triple, and the library's own header, which the relabel sets to AIR 2.5
-           and Metal 3.0 — what its Metal checks a function's deployment target against). Stage 3, which lowers
-           the bitcode's own air.version too, is the fallback: claiming a version older than the code makes the
-           compiler upgrade code that is already newer, and iOS 16's answers "Compiler encountered an internal
-           error" for the screen's compositor (pipeline 14), leaving no frames at all. */
-        if (!start_stage && target != &hv_metallib_ios17) start_stage = 2;
+        /* iOS 16 needs stage 3: not the older-but-partial stage 3 of before, which claimed a version the module did
+           not have (2.4 for 2.6 code) and left header, triple and metadata disagreeing — iOS 16's compiler answers
+           that with "Compiler encountered an internal error" (pipeline 14, the screen's compositor: no frames at
+           all). Stage 3 now claims the version exactly (a metadata node repointed at a constant the module already
+           has), and the header and triple follow whatever the module ends up claiming, so all three agree. */
+        if (!start_stage && target != &hv_metallib_ios17) start_stage = 3;
     }
     NSError *err = nil, *first_err = nil;
     id<MTLLibrary> library = nil;

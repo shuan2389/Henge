@@ -254,7 +254,7 @@ enum { BLOCKINFO = 0, MODULE = 8, CONSTANTS = 11, METADATA = 15, TYPES = 17 };
 #define LOCAL_ABBREVS 96
 
 typedef struct { uint32_t ty; uint8_t is_int; int64_t v; } Value;          /* a module-level value */
-typedef struct { uint8_t kind; uint32_t ty; uint64_t val; Field op[4]; uint8_t nops; } Meta;  /* kind: 0 other, 1 VALUE, 2 small NODE */
+typedef struct { uint8_t kind; uint32_t ty; uint64_t val; Field valf; Field op[4]; uint8_t nops; } Meta;  /* kind: 0 other, 1 VALUE, 2 small NODE */
 
 typedef struct {
     Abbrev info[INFO_IDS][INFO_ABBREVS];
@@ -340,7 +340,7 @@ static void on_metadata(Module *m, const Record *r) {
     if (grow((void **)&m->meta, &m->capmeta, m->nmeta + 1, sizeof *m->meta)) return;
     Meta x;
     memset(&x, 0, sizeof x);
-    if (r->code == 2 && r->n == 2) x.kind = 1, x.ty = (uint32_t)r->f[0].v, x.val = r->f[1].v; /* VALUE: type, value id */
+    if (r->code == 2 && r->n == 2) x.kind = 1, x.ty = (uint32_t)r->f[0].v, x.val = r->f[1].v, x.valf = r->f[1]; /* VALUE: type, value id */
     else if ((r->code == 3 || r->code == 5) && r->n == r->total && r->n <= 4) {                /* NODE, DISTINCT_NODE */
         x.kind = 2, x.nops = (uint8_t)r->n;
         for (unsigned i = 0; i < r->n; i++) x.op[i] = r->f[i];
@@ -414,11 +414,35 @@ static int point_at(uint8_t *bc, const Module *m, const Field *f, uint32_t ty, i
     return -1;
 }
 
+/* How many metadata operands point at a node. */
+static int node_refs(const Module *m, uint64_t node) {
+    int n = 0;
+    for (uint64_t k = 0; k < m->nmeta; k++)
+        for (unsigned i = 0; i < m->meta[k].nops; i++)
+            if (m->meta[k].op[i].v == node + 1) n++;
+    return n;
+}
+
+/* Makes a metadata VALUE node (!{i32 6}) hold v by pointing it at an integer constant the module already has, when
+   nothing else points at the node, so the claim changes nothing but this version. 0: done; -1: not possible. */
+static int claim_value(uint8_t *bc, Module *m, uint64_t node, uint32_t ty, int64_t v, int *shared) {
+    if (node >= m->nmeta || m->meta[node].kind != 1) return -1;
+    *shared = node_refs(m, node) != 1;
+    for (uint64_t k = 0; k < m->nvalues; k++) {
+        if (!m->values[k].is_int || m->values[k].ty != ty || m->values[k].v != v) continue;
+        if (put_field(bc, &m->meta[node].valf, k)) continue;
+        m->meta[node].val = k;
+        return 0;
+    }
+    return -1;
+}
+
 /* Points a version node's operands at metadata holding want[] (want[i] < 0: leave operand i). Where no constant holds
    want[i] and lower_ok has bit i (a minor version), the highest one below it does: an older version than the target's,
    which it also reads (*why notes it). Changes counted, -1 not possible. */
-static int retarget_node(uint8_t *bc, const Module *m, int64_t node, const int64_t *want, unsigned n, unsigned lower_ok,
-                         const char *missing, const char *lowered, const char **why) {
+static int retarget_node(uint8_t *bc, Module *m, int64_t node, const int64_t *want, unsigned n, unsigned lower_ok,
+                         const char *missing, const char *lowered, const char **why, int64_t *got) {
+    if (got) for (unsigned i = 0; i < n; i++) got[i] = -1;
     if (node < 0 || (uint64_t)node >= m->nmeta || m->meta[node].kind != 2 || m->meta[node].nops != n) {
         *why = "a version node is not one this reads";
         return -1;
@@ -430,19 +454,31 @@ static int retarget_node(uint8_t *bc, const Module *m, int64_t node, const int64
         uint32_t ty;
         int64_t v;
         if (!x->op[i].v || meta_int(m, x->op[i].v - 1, &ty, &v)) { *why = "a version number is not an integer constant"; return -1; }
-        if (v == want[i]) continue;
-        if (!point_at(bc, m, &x->op[i], ty, want[i])) { changed++; continue; }
+        if (v == want[i]) { if (got) got[i] = v; continue; }
+        if (!point_at(bc, m, &x->op[i], ty, want[i])) { changed++; if (got) got[i] = want[i]; continue; }
+        int shared = 0;
+        if (!claim_value(bc, m, (uint64_t)x->op[i].v - 1, ty, want[i], &shared)) {
+            if (shared && !*why) *why = "the version was claimed on a metadata constant other metadata share";
+            changed++;
+            if (got) got[i] = want[i];
+            continue;
+        }
         int done = 0;
-        for (int64_t w = want[i] - 1; (lower_ok >> i & 1) && w >= 0 && !done; w--) done = !point_at(bc, m, &x->op[i], ty, w);
+        int64_t found = -1;
+        for (int64_t w = want[i] - 1; (lower_ok >> i & 1) && w >= 0 && !done; w--)
+            if (!point_at(bc, m, &x->op[i], ty, w)) done = 1, found = w;
         if (!done) { *why = missing; return -1; }
         if (!*why) *why = lowered;
         changed++;
+        if (got) got[i] = found;
     }
     return changed;
 }
 
 /* The module's triple and version metadata in [code, code + len), as the target's. Changes counted, -1 if not. */
-static int relabel_bitcode(uint8_t *code, size_t len, const HvMetallibTarget *t, int versions, const char **why) {
+static int relabel_bitcode(uint8_t *code, size_t len, const HvMetallibTarget *t, int versions, const char **why,
+                           int64_t achieved[4]) {
+    achieved[0] = achieved[1] = achieved[2] = achieved[3] = -1;
     size_t start = 0, size = len;
     if (len >= 20 && rd32(code) == 0x0B17C0DE) start = rd32(code + 8), size = rd32(code + 12);
     if (start > len || size > len - start || size < 8 || memcmp(code + start, "BC\xC0\xDE", 4) != 0) { *why = "bitcode not found"; return -1; }
@@ -465,13 +501,58 @@ static int relabel_bitcode(uint8_t *code, size_t len, const HvMetallibTarget *t,
     }
     if (!found) { *why = "the module could not be read"; goto out; }
     rc = 0;
+    /* What the module itself claims, before anything. */
+    int64_t own_air[2] = { -1, -1 }, own_lang[2] = { -1, -1 };
+    {
+        uint32_t ty;
+        int64_t maj, min;
+        if (m->version_node >= 0 && m->meta[m->version_node].kind == 2 && m->meta[m->version_node].nops == 3 &&
+            !meta_int(m, m->meta[m->version_node].op[0].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->version_node].op[1].v - 1, &ty, &min))
+            own_air[0] = maj, own_air[1] = min;
+        if (m->language_node >= 0 && m->meta[m->language_node].kind == 2 && m->meta[m->language_node].nops == 4 &&
+            !meta_int(m, m->meta[m->language_node].op[1].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->language_node].op[2].v - 1, &ty, &min))
+            own_lang[0] = maj, own_lang[1] = min;
+    }
+    if (versions) {
+        int64_t ver[3] = { t->air_major, t->air_minor, -1 }, lang[4] = { -1, t->lang_major, t->lang_minor, -1 };
+        int64_t got_air[3] = { -1, -1, -1 }, got_lang[4] = { -1, -1, -1, -1 };
+        /* Only ever lowered: a module already old enough keeps its numbers. */
+        if (own_air[0] >= 0 && (own_air[0] < t->air_major || (own_air[0] == t->air_major && own_air[1] <= t->air_minor)))
+            ver[0] = ver[1] = -1;
+        if (own_lang[0] >= 0 && (own_lang[0] < t->lang_major || (own_lang[0] == t->lang_major && own_lang[1] <= t->lang_minor)))
+            lang[1] = lang[2] = -1;
+        if (m->version_node >= 0) {
+            int c = retarget_node(bc, m, m->version_node, ver, 3, 1u << 1, "no metadata constant holds the AIR version wanted",
+                                  "the AIR version is claimed older than the target's", why, got_air);
+            if (c < 0) { rc = -1; goto out; }
+            rc += c;
+        }
+        if (m->language_node >= 0) {
+            int c = retarget_node(bc, m, m->language_node, lang, 4, 1u << 2, "no metadata constant holds the Metal version wanted",
+                                  "the Metal version is claimed older than the target's", why, got_lang);
+            if (c < 0) { rc = -1; goto out; }
+            rc += c;
+        }
+        achieved[0] = got_air[0] >= 0 ? got_air[0] : own_air[0];
+        achieved[1] = got_air[1] >= 0 ? got_air[1] : own_air[1];
+        achieved[2] = got_lang[1] >= 0 ? got_lang[1] : own_lang[0];
+        achieved[3] = got_lang[2] >= 0 ? got_lang[2] : own_lang[1];
+    } else {
+        achieved[0] = own_air[0], achieved[1] = own_air[1], achieved[2] = own_lang[0], achieved[3] = own_lang[1];
+    }
     if (m->have_triple) { /* its characters, each into its own field */
+        HvMetallibTarget tt = *t;
+        /* With the versions rewritten, the triple claims what the module now claims: header, triple and metadata then
+           all say one version, where a module that contradicts itself is what iOS 16's compiler answers "Compiler
+           encountered an internal error" to. */
+        if (versions && achieved[0] >= 0 && achieved[0] < 100 && achieved[1] >= 0 && achieved[1] < 100)
+            tt.air_major = (uint16_t)achieved[0], tt.air_minor = (uint16_t)achieved[1];
         Record *r = &m->triple;
         char s[REC_FIELDS + 1], o[64];
         int ok = r->n == r->total && r->n < sizeof o;
         for (unsigned i = 0; ok && i < r->n; i++) ok = r->f[i].kind != OP_LIT && r->f[i].v && r->f[i].v < 128, s[i] = (char)r->f[i].v;
         if (!ok) { *why = "the module's TRIPLE record is not plain characters"; rc = -1; goto out; }
-        int c = triple_for(s, r->n, t, o);
+        int c = triple_for(s, r->n, &tt, o);
         if (c < 0) {
             snprintf(triple_seen, sizeof triple_seen, "the module's triple is not one this rewrites: \"%.*s\"", (int)r->n, s);
             *why = triple_seen;
@@ -480,33 +561,6 @@ static int relabel_bitcode(uint8_t *code, size_t len, const HvMetallibTarget *t,
         }
         for (unsigned i = 0; c && i < r->n; i++)
             if (o[i] != s[i] && put_field(bc, &r->f[i], (unsigned char)o[i])) { *why = "the triple's characters do not fit"; rc = -1; goto out; }
-        rc += c;
-    }
-    int64_t ver[3] = { t->air_major, t->air_minor, -1 }, lang[4] = { -1, t->lang_major, t->lang_minor, -1 };
-    /* Only ever lowered: a library already old enough keeps its numbers. */
-    {
-        uint32_t ty;
-        int64_t maj, min;
-        if (m->version_node >= 0 && m->meta[m->version_node].kind == 2 && m->meta[m->version_node].nops == 3 &&
-            !meta_int(m, m->meta[m->version_node].op[0].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->version_node].op[1].v - 1, &ty, &min) &&
-            (maj < t->air_major || (maj == t->air_major && min <= t->air_minor)))
-            ver[0] = ver[1] = -1;
-        if (m->language_node >= 0 && m->meta[m->language_node].kind == 2 && m->meta[m->language_node].nops == 4 &&
-            !meta_int(m, m->meta[m->language_node].op[1].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->language_node].op[2].v - 1, &ty, &min) &&
-            (maj < t->lang_major || (maj == t->lang_major && min <= t->lang_minor)))
-            lang[1] = lang[2] = -1;
-    }
-    if (!versions) goto out;
-    if (m->version_node >= 0) {
-        int c = retarget_node(bc, m, m->version_node, ver, 3, 1u << 1, "no metadata constant holds the AIR version wanted",
-                              "the AIR version is claimed older than the target's (no metadata constant holds its minor)", why);
-        if (c < 0) { rc = -1; goto out; }
-        rc += c;
-    }
-    if (m->language_node >= 0) {
-        int c = retarget_node(bc, m, m->language_node, lang, 4, 1u << 2, "no metadata constant holds the Metal version wanted",
-                              "the Metal version is claimed older than the target's (no metadata constant holds its minor)", why);
-        if (c < 0) { rc = -1; goto out; }
         rc += c;
     }
 out:
@@ -544,16 +598,14 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
     for (uint32_t k = 0; k < count && f + 4 <= end; k++) {
         uint32_t size = rd32(f);
         if (size < 4 || size > (size_t)(end - f)) break;
-        uint8_t *hash = NULL, *tg = f + 4, *fend = f + size;
+        uint8_t *hash = NULL, *vers = NULL, *tg = f + 4, *fend = f + size;
         uint64_t mdsz = 0, bc_off = ~0ull;
         while (tg + 6 <= fend && memcmp(tg, "ENDT", 4) != 0) {
             uint16_t n = rd16(tg + 4);
             uint8_t *d = tg + 6;
             if (d + n > fend) break;
             if (!memcmp(tg, "VERS", 4) && n >= 8) {
-                if (rd16(d) == t->air_major && rd16(d + 2) > t->air_minor) wr16(d + 2, t->air_minor), changed++;
-                if (rd16(d + 4) > t->lang_major || (rd16(d + 4) == t->lang_major && rd16(d + 6) > t->lang_minor))
-                    wr16(d + 4, t->lang_major), wr16(d + 6, t->lang_minor), changed++;
+                vers = d; /* written below, once the module has said what it claims */
             } else if (!memcmp(tg, "HASH", 4) && n == 32) {
                 hash = d;
             } else if (!memcmp(tg, "MDSZ", 4) && n == 8) {
@@ -563,15 +615,32 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
             }
             tg = d + n;
         }
+        int64_t achieved[4] = { -1, -1, -1, -1 };
         if (stage >= 2 && hash && bc_off != ~0ull && bc_off <= bcs && mdsz <= bcs - bc_off) {
             uint8_t *code = buf + bc + bc_off;
             const char *w = NULL;
-            int c = relabel_bitcode(code, (size_t)mdsz, t, stage >= 3, &w);
+            int c = relabel_bitcode(code, (size_t)mdsz, t, stage >= 3, &w, achieved);
             if (!*why && (c < 0 || w)) *why = w ? w : "unreadable bitcode";
             int p = relabel_plain_triples(code, (size_t)mdsz, t);
             if (c > 0 || p > 0) {
                 CC_SHA256(code, (CC_LONG)mdsz, hash);
                 changed += (c > 0 ? c : 0) + p;
+            }
+        }
+        if (vers) { /* the header says what the module says: one version, in all three places */
+            uint16_t amaj = achieved[0] >= 0 ? (uint16_t)achieved[0] : t->air_major;
+            uint16_t amin = achieved[1] >= 0 ? (uint16_t)achieved[1] : t->air_minor;
+            uint16_t lmaj = achieved[2] >= 0 ? (uint16_t)achieved[2] : t->lang_major;
+            uint16_t lmin = achieved[3] >= 0 ? (uint16_t)achieved[3] : t->lang_minor;
+            if (rd16(vers) > amaj || (rd16(vers) == amaj && rd16(vers + 2) > amin))
+                wr16(vers, amaj), wr16(vers + 2, amin), changed++;
+            if (rd16(vers + 4) > lmaj || (rd16(vers + 4) == lmaj && rd16(vers + 6) > lmin))
+                wr16(vers + 4, lmaj), wr16(vers + 6, lmin), changed++;
+            if (stage >= 3 && t->os_major < 17) {
+                static int said;
+                if (!said) said = 1, fprintf(stderr, "hengevm: pvg-metal: relabelled for iOS %u: header, triple and module "
+                                                     "all claim AIR %u.%u and Metal %u.%u\n",
+                                             (unsigned)t->os_major, (unsigned)amaj, (unsigned)amin, (unsigned)lmaj, (unsigned)lmin);
             }
         }
         f += size;
