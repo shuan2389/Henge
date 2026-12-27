@@ -1,0 +1,47 @@
+workflows:
+  henge-ios16:
+    name: Henge iOS 16 (iPadOS 16.4.1)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        HUSK: $CM_BUILD_DIR/Husk
+        IOS_DEPS: $CM_BUILD_DIR/Husk/build/ios-arm64/sysroot
+    scripts:
+      - name: Build tools
+        script: |
+          set -euxo pipefail
+          brew install xcodegen meson ninja pkg-config || true
+          rustup target add aarch64-apple-ios || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            . "$HOME/.cargo/env"
+            rustup target add aarch64-apple-ios
+          }
+          xcodebuild -version
+      - name: Check out Husk
+        script: |
+          set -euxo pipefail
+          cd "$CM_BUILD_DIR"
+          rm -rf Husk
+          git clone --depth 1 https://github.com/Leviidev/Husk Husk
+      - name: Fetch Husk third-party sources
+        script: cd "$HUSK" && bash scripts/fetch_sources.sh
+      - name: Build iOS libraries (libffi, glib, libslirp)
+        script: cd "$HUSK" && bash scripts/build_ios.sh libffi glib libslirp
+      - name: Build on-device pairing library
+        script: cd "$HUSK" && bash scripts/build_rppairing_ios.sh
+      - name: Copy prebuilt deps into Henge
+        script: cd "$CM_BUILD_DIR" && zsh ios/scripts/fetch_deps.sh
+      - name: Build restore stack
+        script: cd "$CM_BUILD_DIR" && zsh tools/build_ios_restore.sh
+      - name: Build engine
+        script: cd "$CM_BUILD_DIR" && make ios-lib
+      - name: Package Henge.ipa
+        script: cd "$CM_BUILD_DIR" && zsh ios/scripts/package_ipa.sh
+      - name: Package Henge.tipa
+        script: cd "$CM_BUILD_DIR" && zsh ios/scripts/package_ipa.sh --trollstore
+    artifacts:
+      - $HOME/Desktop/Henge.ipa
+      - $HOME/Desktop/Henge.tipa
+      - $CM_BUILD_DIR/ios/build/DerivedData.buildlog
