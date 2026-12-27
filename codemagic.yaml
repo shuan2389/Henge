@@ -45,8 +45,48 @@ workflows:
         script: cd "$CM_BUILD_DIR" && zsh tools/build_ios_restore.sh
       - name: Build engine
         script: cd "$CM_BUILD_DIR" && make ios-lib
+      # Xcode 27 iPhoneOS SDKs ship Foundation/NSURL.h importing the macOS-only
+      # Foundation/NSURLHandle.h, which is absent from the SDK. Map the missing path
+      # onto our shim with a VFS overlay (picked up via OTHER_CFLAGS/OTHER_SWIFT_FLAGS).
+      - name: Prepare SDK header shim
+        script: |
+          set -euxo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          H="$SDK/System/Library/Frameworks/Foundation.framework/Headers/NSURLHandle.h"
+          echo "SDK=$SDK"
+          if [ -f "$H" ]; then
+            echo "SDK already has NSURLHandle.h"
+          else
+            cat > "$CM_BUILD_DIR/core/sdk-overlay.yaml" <<EOF
+          {
+            "version": 0,
+            "roots": [
+              {
+                "type": "file",
+                "name": "$H",
+                "external-contents": "$CM_BUILD_DIR/core/Foundation/NSURLHandle.h"
+              }
+            ]
+          }
+          EOF
+            cat "$CM_BUILD_DIR/core/sdk-overlay.yaml"
+          fi
       - name: Package Henge.ipa
-        script: cd "$CM_BUILD_DIR" && zsh ios/scripts/package_ipa.sh
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          if ! zsh ios/scripts/package_ipa.sh; then
+            LOG="$CM_BUILD_DIR/ios/build/DerivedData.buildlog"
+            if [ -f "$LOG" ]; then
+              echo "=== error lines with context ==="
+              grep -n -B6 -E "error:" "$LOG" | head -120 || true
+              echo "=== first 40 log lines ==="
+              head -40 "$LOG" || true
+            else
+              echo "no buildlog"
+            fi
+            exit 1
+          fi
       - name: Package Henge.tipa
         script: cd "$CM_BUILD_DIR" && zsh ios/scripts/package_ipa.sh --trollstore
     artifacts:
