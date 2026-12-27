@@ -426,8 +426,20 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
    iOS 16's Metal refuses function by function ("deployment target 0x00020006 ... this OS 0x00020005",
    "language version 3.1 which is incompatible with this OS"): those go out relabelled as iOS 16 ones. */
 static const HvMetallibTarget *hv_pvg_relabel_target(void) {
-    if (@available(iOS 17.0, *)) return &hv_metallib_ios17;
-    return &hv_metallib_ios16;
+    /* Not @available(iOS 17.0, *): on iPadOS 16.4.1 under Dopamine it answers true, so every library was
+       relabelled as an iOS 17 one (AIR 2.6, Metal 3.1) and Metal refused every pipeline built from it
+       ("deployment target 0x00020006 ... this OS 0x00020005"), leaving a black screen and only the cursor.
+       Ask the OS its version instead. */
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    BOOL ios17 = v.majorVersion >= 17;
+    const HvMetallibTarget *t = ios17 ? &hv_metallib_ios17 : &hv_metallib_ios16;
+    fprintf(stderr,
+            "hengevm: pvg-metal: this OS reports %ld.%ld.%ld: relabelling libraries for iOS %u "
+            "(file 2.%u, AIR %u.%u, Metal %u.%u)\n",
+            (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion, (unsigned)t->os_major,
+            (unsigned)t->file_minor, (unsigned)t->air_major, (unsigned)t->air_minor,
+            (unsigned)t->lang_major, (unsigned)t->lang_minor);
+    return t;
 }
 
 @implementation HvReplay
