@@ -18,8 +18,11 @@ if [ "$1" = mac ]; then
 else
     BUILD="$ROOT/build/ios"
     SDKNAME=iphoneos
-    CC=(xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0)
-    CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0)
+    CC=(xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0)
+    # The sysroot has to be named: with CMAKE_SYSTEM_NAME=iOS and no explicit SDK,
+    # cmake picks the macOS one and emits Mac Catalyst objects ("-macabi"), which the
+    # app cannot link into an iOS build.
+    CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_SYSROOT=iphoneos)
 fi
 OUT="$BUILD/restore"
 DEPS="$BUILD/deps"
