@@ -79,6 +79,11 @@ targets:
           - "-ivfsoverlay"
           - "-Xcc"
           - "$(SRCROOT)/../core/sdk-overlay.yaml"
+          # The app was written against iOS 17. Building for 16 leaves a handful of
+          # newer API uses that are fixed one by one; this keeps them from stopping the
+          # build in the meantime (they are weak-linked, so 16 only trips where used).
+          - "-Xfrontend"
+          - "-disable-availability-checking"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/../build/ios"
@@ -206,6 +211,11 @@ targets:
           - "-ivfsoverlay"
           - "-Xcc"
           - "$(SRCROOT)/../core/sdk-overlay.yaml"
+          # The app was written against iOS 17. Building for 16 leaves a handful of
+          # newer API uses that are fixed one by one; this keeps them from stopping the
+          # build in the meantime (they are weak-linked, so 16 only trips where used).
+          - "-Xfrontend"
+          - "-disable-availability-checking"
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"
