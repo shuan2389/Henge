@@ -85,6 +85,7 @@ workflows:
         # is listed in one place, before the real (lenient) build produces the package.
         ignore_failure: true
         script: |
+          set +e
           cd "$CM_BUILD_DIR/ios"
           xcodegen generate >/dev/null
           OV="$CM_BUILD_DIR/core/sdk-overlay.yaml"
@@ -101,6 +102,8 @@ workflows:
           grep -oE "^[^:]+:[0-9]+:[0-9]+: error: .*" build/diag.log | grep -v "is only available in iOS" | sort -u | head -40 || true
           echo "=== counts ==="
           grep -c "error:" build/diag.log || true
+          echo "=== diag log head ==="
+          head -12 build/diag.log || true
       - name: Package Henge.ipa
         script: |
           set -e
@@ -110,6 +113,8 @@ workflows:
             if [ -f "$LOG" ]; then
               echo "=== error lines with context ==="
               grep -n -B6 -E "error:" "$LOG" | head -120 || true
+              echo "=== linker lines ==="
+              grep -n -E "^(ld|clang): |Undefined symbols|referenced from" "$LOG" | head -40 || true
               echo "=== first 40 log lines ==="
               head -40 "$LOG" || true
             else
