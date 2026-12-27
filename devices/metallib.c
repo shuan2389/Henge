@@ -27,6 +27,9 @@
 #include <string.h>
 
 const HvMetallibTarget hv_metallib_ios17 = { "ios", 0x0001, 0x82, 17, 7, 2, 6, 3, 1 };
+/* iOS 16 reads AIR 2.5 and Metal 3.0: what its Metal reports as its own (0x00020005), and what the
+   function deployment targets macOS sends (2.6) and their language version (3.1) both exceed. */
+const HvMetallibTarget hv_metallib_ios16 = { "ios", 0x0001, 0x82, 16, 6, 2, 5, 3, 0 };
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }

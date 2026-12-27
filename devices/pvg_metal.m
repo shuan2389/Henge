@@ -422,6 +422,14 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 }
 @end
 
+/* The library target this OS can read. Before iOS 17 macOS's libraries claim AIR 2.6 and Metal 3.1, which
+   iOS 16's Metal refuses function by function ("deployment target 0x00020006 ... this OS 0x00020005",
+   "language version 3.1 which is incompatible with this OS"): those go out relabelled as iOS 16 ones. */
+static const HvMetallibTarget *hv_pvg_relabel_target(void) {
+    if (@available(iOS 17.0, *)) return &hv_metallib_ios17;
+    return &hv_metallib_ios16;
+}
+
 @implementation HvReplay
 
 - (void)complain:(NSString *)what {
@@ -459,6 +467,11 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
        "Target OS is incompatible", the module still saying macOS (issue 44). The stage that worked is tried first
        from then on. Stage 3 (the version metadata too) only when asked for: HV_PVG_RELABEL=3. HV_PVG_NO_RELABEL:
        never. */
+    /* Which OS the library is relabelled for: iOS 16 reads AIR 2.5 and Metal 3.0, so macOS's 2.6/3.1 claims
+       make every pipeline built from it fail "deployment target ... incompatible with this OS" and "using
+       language version 3.1 which is incompatible with this OS" (the black screen with only the Mac's cursor). */
+    static const HvMetallibTarget *target;
+    if (!target) target = hv_pvg_relabel_target();
     static int start_stage = -1; /* 0: as sent; 1, 2, 3: relabelled */
     static int no_relabel = -1;
     if (no_relabel < 0) no_relabel = getenv("HV_PVG_NO_RELABEL") != NULL;
@@ -468,13 +481,15 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     }
     NSError *err = nil, *first_err = nil;
     id<MTLLibrary> library = nil;
-    int last_stage = no_relabel ? 0 : start_stage >= 3 ? 3 : 2, loaded_at = -1;
+    /* Stage 3 also lowers the bitcode's own air.version/air.language_version, which is what iOS 16 needs:
+       without it the functions still say 3.1 and every pipeline is refused even though the library loaded. */
+    int last_stage = no_relabel ? 0 : (start_stage >= 3 || target != &hv_metallib_ios17) ? 3 : 2, loaded_at = -1;
     for (int stage = no_relabel ? 0 : start_stage; stage <= last_stage && !library; stage = stage ? stage + 1 : 2) {
         NSMutableData *try = lib;
         if (stage) {
             try = [lib mutableCopy];
             const char *why = NULL;
-            if (hv_metallib_relabel(try.mutableBytes, try.length, stage, &why) <= 0) continue;
+            if (hv_metallib_relabel_for(try.mutableBytes, try.length, stage, target, &why) <= 0) continue;
             if (why) [self complain:[NSString stringWithFormat:@"library: relabelled (stage %d) only in part: %s", stage, why]];
         }
         dispatch_data_t data = dispatch_data_create(try.bytes, try.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);

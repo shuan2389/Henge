@@ -32,6 +32,8 @@ typedef struct {
 } HvMetallibTarget;
 
 extern const HvMetallibTarget hv_metallib_ios17;
+/* The same for iOS 16 (AIR 2.5, Metal 3.0): macOS 15's libraries claim 2.6 and 3.1, which iOS 16 refuses. */
+extern const HvMetallibTarget hv_metallib_ios16;
 
 /* As hv_metallib_relabel, for any target (tests relabel a newer macOS's libraries for the one they run on). */
 int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetallibTarget *t, const char **why);
