@@ -2,7 +2,12 @@ name: Henge
 options:
   bundleIdPrefix: com.henge
   deploymentTarget:
-    iOS: "17.0"
+    # iPadOS 16 is usable: nothing here is an unguarded iOS 17 API -- the volume
+    # interception (17.2), Liquid Glass (26) and the built-in StikJIT helper (26) are
+    # all behind #available, and the JIT helper keeps its own 26.0 target. Building at
+    # 17.0 made Xcode skip Swift's back-deployment libraries, so a 16.x device could
+    # only run a hand-patched binary; at 16.0 they are embedded.
+    iOS: "16.0"
   createIntermediateGroups: true
 
 settings:
