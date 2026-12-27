@@ -131,7 +131,10 @@ targets:
         script: |
           set -e
           cd "$SRCROOT/.."
-          make ios-lib build/henge-agent.gz build/tl-samples.dmg
+          # The Mac sample programs (tl/tests/*) must be built for macOS. Inside an
+          # Xcode build phase SDKROOT is the iPhoneOS SDK, which xcrun would then hand
+          # to their clang and fail on headers the iOS SDK does not have.
+          env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET make ios-lib build/henge-agent.gz build/tl-samples.dmg
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:
