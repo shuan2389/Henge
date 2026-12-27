@@ -26,11 +26,19 @@ workflows:
           rm -rf Husk
           git clone --depth 1 https://github.com/Leviidev/Husk Husk
       - name: Fetch Husk third-party sources
-        script: cd "$HUSK" && bash scripts/fetch_sources.sh
+        script: |
+          export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          cd "$HUSK" && bash scripts/fetch_sources.sh
       - name: Build iOS libraries (libffi, glib, libslirp)
-        script: cd "$HUSK" && bash scripts/build_ios.sh libffi glib libslirp
+        script: |
+          export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          cd "$HUSK" && bash scripts/build_ios.sh libffi glib libslirp
       - name: Build on-device pairing library
-        script: cd "$HUSK" && bash scripts/build_rppairing_ios.sh
+        script: |
+          set -euxo pipefail
+          export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          command -v cargo || { echo "cargo missing"; ls -la "$HOME/.cargo/bin" || true; exit 1; }
+          cd "$HUSK" && bash scripts/build_rppairing_ios.sh
       - name: Copy prebuilt deps into Henge
         script: cd "$CM_BUILD_DIR" && zsh ios/scripts/fetch_deps.sh
       - name: Build restore stack
