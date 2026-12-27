@@ -74,16 +74,12 @@ struct WindowStyle: UIViewRepresentable {
 
 extension View {
     /// Liquid Glass where iOS has it, for controls floating over a Mac's screen.
-    @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            glassEffect(.regular, in: shape)
-        } else {
-            background(.ultraThinMaterial, in: shape)
-        }
-        #else
+    ///
+    /// The glass branch is not compiled in: a new-OS type named inside `if #available` still
+    /// lands in the view's opaque return type, and resolving it on iOS 16/17 crashes in
+    /// swift_getTypeByMangledName. The material reads the same over a Mac's screen.
+    func deskGlass<S: Shape>(in shape: S) -> some View {
         background(.ultraThinMaterial, in: shape)
-        #endif
     }
 
     /// Keeps a page's content a readable width on a big screen.

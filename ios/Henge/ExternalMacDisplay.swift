@@ -28,19 +28,16 @@ struct ExternalMacDisplay: View {
 struct ExternalMacDisplayModifier: ViewModifier {
     let presentation: MacPresentation
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let session = content
+        // The iOS 27 `.sceneAccessory { ExternalNonInteractiveAccessory { … } }` path is not
+        // compiled in: even inside `if #available`, its types end up in this function's opaque
+        // return type, so Swift asks SwiftUI for their metadata on launch — and on iOS 16/17
+        // that lookup dereferences nothing and the process dies with SIGSEGV in
+        // swift_getTypeByMangledName before any of the session's own code runs.
+        // Before iOS 27 a connected display is a scene of its own, which LegacyExternalDisplay
+        // drives; that is the only path this build (iOS 16 target) needs.
+        content
             .onAppear { LegacyExternalDisplay.shared.begin(presentation) }
             .onDisappear { LegacyExternalDisplay.shared.end(presentation) }
-        if #available(iOS 27.0, *) { // the compiler requires this to call the iOS 27 sceneAccessory API
-            session.sceneAccessory {
-                ExternalNonInteractiveAccessory {
-                    ExternalMacDisplay(presentation: presentation)
-                }
-            }
-        } else {
-            session
-        }
     }
 }
