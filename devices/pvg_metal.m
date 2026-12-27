@@ -478,6 +478,11 @@ static const HvMetallibTarget *hv_pvg_relabel_target(void) {
     if (start_stage < 0) { /* HV_PVG_RELABEL=N (testing): every library relabelled at stage N from the start */
         const char *f = getenv("HV_PVG_RELABEL");
         start_stage = f && atoi(f) >= 1 && atoi(f) <= 3 ? atoi(f) : 0;
+        /* iOS 16: stage 2 alone is not enough. It makes the library load, but each function keeps the bitcode's
+           own air.version 2.6 and air.language_version 3.1, so every pipeline is still refused ("deployment
+           target 0x00020006 ... this OS 0x00020005", "language version 3.1 ... incompatible") and the screen
+           stays black with only the cursor. Go straight to stage 3, which lowers those too. */
+        if (!start_stage && target != &hv_metallib_ios17) start_stage = 3;
     }
     NSError *err = nil, *first_err = nil;
     id<MTLLibrary> library = nil;
@@ -498,7 +503,7 @@ static const HvMetallibTarget *hv_pvg_relabel_target(void) {
         if (library) loaded_at = stage;
         if (!library && !first_err) first_err = err;
         if (library && (stage != start_stage || (stage && first_err == nil && !getenv("HV_PVG_RELABEL_QUIET")))) {
-            [self complain:[NSString stringWithFormat:@"library: loaded relabelled for iOS 17 (stage %d; as sent: %@)", stage,
+            [self complain:[NSString stringWithFormat:@"library: loaded relabelled for iOS %u (stage %d; as sent: %@)", (unsigned)target->os_major, stage,
                                                       first_err.localizedDescription ?: @"not tried"]];
             start_stage = stage;
         } else if (!library && stage) {
