@@ -44,7 +44,9 @@ workflows:
       - name: Build restore stack
         script: cd "$CM_BUILD_DIR" && zsh tools/build_ios_restore.sh
       - name: Build engine
-        script: cd "$CM_BUILD_DIR" && make ios-lib
+        # Builds the samples for macOS ahead of Xcode: inside a build phase SDKROOT is
+        # the iPhoneOS SDK and their clang would be pointed at it.
+        script: cd "$CM_BUILD_DIR" && make ios-lib build/henge-agent.gz build/tl-samples.dmg
       # Xcode 27 iPhoneOS SDKs ship Foundation/NSURL.h importing the macOS-only
       # Foundation/NSURLHandle.h, which is absent from the SDK. Map the missing path
       # onto our shim with a VFS overlay (picked up via OTHER_CFLAGS/OTHER_SWIFT_FLAGS).
@@ -57,6 +59,13 @@ workflows:
           if [ -f "$H" ]; then
             echo "SDK already has NSURLHandle.h"
           else
+            if sudo -n true 2>/dev/null && sudo -n cp "$CM_BUILD_DIR/core/Foundation/NSURLHandle.h" "$H" 2>/dev/null; then
+              echo "wrote the missing header into the SDK"
+            elif cp "$CM_BUILD_DIR/core/Foundation/NSURLHandle.h" "$H" 2>/dev/null; then
+              echo "wrote the missing header into the SDK (no sudo)"
+            else
+              echo "SDK is read-only; using the VFS overlay instead"
+            fi
             cat > "$CM_BUILD_DIR/core/sdk-overlay.yaml" <<EOF
           {
             "version": 0,
