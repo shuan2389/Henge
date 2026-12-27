@@ -80,6 +80,27 @@ workflows:
           EOF
             cat "$CM_BUILD_DIR/core/sdk-overlay.yaml"
           fi
+      - name: Availability audit
+        # Compiles once with availability checking on, so every iOS 17+ API the code uses
+        # is listed in one place, before the real (lenient) build produces the package.
+        ignore_failure: true
+        script: |
+          cd "$CM_BUILD_DIR/ios"
+          xcodegen generate >/dev/null
+          OV="$CM_BUILD_DIR/core/sdk-overlay.yaml"
+          SW=""
+          [ -f "$OV" ] && SW="-Xcc -ivfsoverlay -Xcc $OV"
+          set +e
+          xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DiagDD \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            OTHER_SWIFT_FLAGS="$SW" build > build/diag.log 2>&1
+          echo "=== iOS 17+ API uses (unique) ==="
+          grep -oE "^[^:]+:[0-9]+:[0-9]+: error: '[^']+' is only available in iOS 1[7-9][^ ]*" build/diag.log | sort -u | head -200 || true
+          echo "=== any other errors (unique) ==="
+          grep -oE "^[^:]+:[0-9]+:[0-9]+: error: .*" build/diag.log | grep -v "is only available in iOS" | sort -u | head -40 || true
+          echo "=== counts ==="
+          grep -c "error:" build/diag.log || true
       - name: Package Henge.ipa
         script: |
           set -e
@@ -102,3 +123,4 @@ workflows:
       - $HOME/Desktop/Henge.ipa
       - $HOME/Desktop/Henge.tipa
       - $CM_BUILD_DIR/ios/build/DerivedData.buildlog
+      - $CM_BUILD_DIR/ios/build/diag.log
