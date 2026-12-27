@@ -31,6 +31,12 @@ jobs:
     # runner. Table: https://github.com/actions/runner-images#available-images
     runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      # Xcode 27.1's iPhoneOS27.1 SDK ships a Foundation/NSURL.h that imports
+      # Foundation/NSURLHandle.h, a macOS-only header with no iOS counterpart, so
+      # every iOS build on 27.1 dies before compiling anything. Pin the 27.0
+      # toolchain the 0.3 release was built with (and that run #23 used).
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
 
     steps:
       - name: Check out Henge (this fork)
