@@ -102,28 +102,51 @@ static void legacy_apply(HvCpu *c) {
     c->x[8] = result;
 }
 
+/* First few candidates that are not accepted, with what was seen, so a field log tells a
+   kernel the table does not know from a handler whose shape changed. */
+static pthread_mutex_t miss_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned miss_count;
+
 int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
-    if (!cpu || cpu->el != 1) return 0;
+    if (!cpu) return 0;
     HvMachine *m = cpu->m;
     /* One handler per boot: once it is found, no other CSET is it, and every re-translation of the
-       same site is answered without touching guest memory again. */
+       same site is answered without touching guest memory again. The site is the kernel's text at
+       any EL; only a first-time lookup needs the translating CPU to be in EL1 (translate_one runs
+       on a kernel block, so it is) for its page tables to be the kernel's. */
     uint64_t known = __atomic_load_n(&m->compat_pc, __ATOMIC_ACQUIRE);
     if (known) return known == pc;
+    if (cpu->el != 1) return 0;
     if (pc >> 40 != 0xfffffe || pc < 56) return 0;
     uint8_t code[104];
     uint64_t va = pc - 56;
-    if (!read_kernel(cpu, va, code, sizeof code) || !hv_legacy_vmm_match(code, sizeof code)) return 0;
-    const LegacyKernel *kernel = verified_kernel(cpu, va);
-    if (!kernel) return 0;
-    /* The handler's ADRP/ADD pair names "vmm-present"; resolve it and check the text. */
-    uint32_t adrp, add;
-    memcpy(&adrp, code + 28, 4);
-    memcpy(&add, code + 32, 4);
-    int64_t imm = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3);
-    if (imm & (1 << 20)) imm -= 1 << 21;
-    uint64_t key = ((va + 28) & ~0xfffull) + imm * 4096 + (add >> 10 & 0xfff);
-    char text[12];
-    if (!read_kernel(cpu, key, text, sizeof text) || memcmp(text, "vmm-present", 12)) return 0;
+    int shape = read_kernel(cpu, va, code, sizeof code) && hv_legacy_vmm_match(code, sizeof code);
+    const LegacyKernel *kernel = shape ? verified_kernel(cpu, va) : NULL;
+    int keyed = 0;
+    if (kernel) {
+        /* The handler's ADRP/ADD pair names "vmm-present"; resolve it and check the text. */
+        uint32_t adrp, add;
+        memcpy(&adrp, code + 28, 4);
+        memcpy(&add, code + 32, 4);
+        int64_t imm = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3);
+        if (imm & (1 << 20)) imm -= 1 << 21;
+        uint64_t key = ((va + 28) & ~0xfffull) + imm * 4096 + (add >> 10 & 0xfff);
+        char text[12];
+        keyed = read_kernel(cpu, key, text, sizeof text) && !memcmp(text, "vmm-present", 12);
+    }
+    if (!kernel || !keyed) {
+        pthread_mutex_lock(&miss_lock);
+        if (miss_count < 8) {
+            char seen[80] = "";
+            if (shape && va >= kernels[0].version_delta)
+                read_kernel(cpu, va - kernels[0].version_delta, seen, sizeof seen - 1);
+            fprintf(stderr, "hengevm: account compatibility: CSET at %llx not used (shape %d, known kernel %d, "
+                    "vmm-present key %d, version \"%s\")\n", (unsigned long long)pc, shape, kernel != NULL, keyed, seen);
+            miss_count++;
+        }
+        pthread_mutex_unlock(&miss_lock);
+        return 0;
+    }
     __atomic_store_n(&m->compat_proc_comm, kernel->proc_comm, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
         fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use for %s\n",
@@ -134,7 +157,9 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
 void hv_legacy_vmm_configure(HvMachine *m) {
     if (!m) return;
     scope_count = 0;
+    miss_count = 0;
     __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
     m->compat_match = hv_legacy_vmm_handle;
     m->compat_apply = legacy_apply;
+    fprintf(stderr, "hengevm: account compatibility: armed (per-process vmm-present policy)\n");
 }
