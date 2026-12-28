@@ -65,7 +65,9 @@ int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const
         "cloudd", "bird", "CloudKeychainProxy", "TrustedPeersHelper", "securityd",
         "cdpd", "secd", "Passwords", "com.apple.sbd", "dataaccessd",
         "FindMy", "findmydeviced", "fmfd", "searchpartyd",
-        "contactsd", "remindd", "CalendarAgent", "Notes", "cloudphotod", "photolibraryd"};
+        "contactsd", "remindd", "CalendarAgent", "Notes", "cloudphotod", "photolibraryd",
+        /* Apple Music, TV, Podcasts and Books: sign-in and DRM playback. */
+        "Music", "TV", "Podcasts", "iTunes", "Books", "MusicUI", "AMPLibraryAgent"};
     if (name) *name = NULL;
     char process[33];
     if (!hv_legacy_vmm_process_name_at(proc, size, off, process)) return 0;
