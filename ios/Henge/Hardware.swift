@@ -208,6 +208,7 @@ final class HardwareMouse {
 
     func stop() {
         PointerLock.set(false)
+        endPan()
         releaseButtons()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
@@ -258,33 +259,82 @@ final class HardwareMouse {
         if !pressed { StickyKeys.shared.releaseAll() }
     }
 
-    /// GameController puts vertical motion on the first axis and horizontal on the second.
-    /// macOS accelerates wheel units roughly quadratically, so use a tunable square root
-    /// and cap each event to keep a small pad gesture from jumping across a page.
+    /// GameController puts vertical motion on the first axis and horizontal on the second, as positions: what a report
+    /// moved is the difference from the one before. A sideways swipe is sent to the guest as two fingers moving on the
+    /// emulated pad, not as a wheel: macOS reads a wheel's second axis as tilt and does nothing with it, while two
+    /// fingers are its own gesture — page swipe in Safari, a Space change, whatever it is set to do.
     private func scrolled(_ first: Float, _ second: Float) {
         // GameController reports both axis states when either one changes. On a
         // Magic Keyboard it calls us twice per movement, with one stale axis in
         // each call; sending both values doubles the scroll and adds sideways drift.
         let verticalChanged = first != lastScrollFirst
         let horizontalChanged = second != lastScrollSecond
+        let sideways = second - lastScrollSecond
         lastScrollFirst = first
         lastScrollSecond = second
         let mostlyVertical = abs(first) > 2 * abs(second)
         let mostlyHorizontal = abs(second) > 2 * abs(first)
         let verticalRaw = verticalChanged && !mostlyHorizontal ? -first : 0
-        let horizontalRaw = horizontalChanged && !mostlyVertical ? second : 0
         let defaults = UserDefaults.standard
         let configured = defaults.object(forKey: Self.scrollSpeedKey) == nil
             ? 0.3 : defaults.double(forKey: Self.scrollSpeedKey)
         let scale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
         let way: Int32 = reverse ? -1 : 1
-        let horizontal = way * Self.wheelUnits(horizontalRaw, scale: scale)
         let vertical = way * Self.wheelUnits(verticalRaw, scale: scale)
         if scrollsLogged < 24 {
             scrollsLogged += 1
-            HengeLog.log("input", "scroll raw: \(first), \(second); units: \(horizontal), \(vertical)")
+            HengeLog.log("input", "scroll raw: \(first), \(second); sideways: \(sideways); units: \(vertical)")
         }
-        if horizontal != 0 || vertical != 0 { henge_vm_mouse_scroll(horizontal, vertical) }
+        if horizontalChanged && !mostlyVertical { pan(sideways) }
+        if vertical != 0 { henge_vm_mouse_scroll(0, vertical) }
+    }
+
+    /* Two fingers on the emulated pad, while a sideways swipe goes on. Ids 4 and 5: the touch surface on the iPad's
+       screen hands out 1, 2, 3 first, so these are free unless four fingers are on it. */
+    private var panOn = false
+    private var panX: CGFloat = 0
+    private var panTravel: Float = 0
+    private var panEnd: DispatchWorkItem?
+    private static let panIDs: (Int32, Int32) = (4, 5)
+    private static let padW: Int32 = 8134, padH: Int32 = 5206
+
+    private static func stamp() -> UInt32 { UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000) }
+
+    private func pan(_ sideways: Float) {
+        panTravel += abs(sideways)
+        let cy = CGFloat(Self.padH) / 2, cx = CGFloat(Self.padW) / 2
+        if !panOn {
+            // A twitch is not a swipe, and two fingers that tap would be a right click: wait for real travel.
+            guard panTravel > 1.5 else { return }
+            panOn = true
+            panX = 0
+            let ts = Self.stamp()
+            henge_vm_touch(Self.panIDs.0, 0, Int32(cx - 320), Int32(cy), ts)
+            henge_vm_touch(Self.panIDs.1, 0, Int32(cx + 320), Int32(cy), ts)
+            henge_vm_touch_frame(ts)
+        }
+        panX += CGFloat(sideways) * 260
+        let x = min(max(cx + panX, 500), CGFloat(Self.padW) - 500)
+        let ts = Self.stamp()
+        henge_vm_touch(Self.panIDs.0, 1, Int32(x - 320), Int32(cy), ts)
+        henge_vm_touch(Self.panIDs.1, 1, Int32(x + 320), Int32(cy), ts)
+        henge_vm_touch_frame(ts)
+        panEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in self?.endPan() }
+        panEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: end)
+    }
+
+    /// The fingers come up once the swipe has stopped, which is what ends the gesture in the guest.
+    private func endPan() {
+        guard panOn else { return }
+        panOn = false
+        panTravel = 0
+        panX = 0
+        let ts = Self.stamp()
+        henge_vm_touch(Self.panIDs.0, 2, 0, 0, ts)
+        henge_vm_touch(Self.panIDs.1, 2, 0, 0, ts)
+        henge_vm_touch_frame(ts)
     }
 
     private static func wheelUnits(_ value: Float, scale: Float) -> Int32 {
