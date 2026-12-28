@@ -165,6 +165,13 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     int pass_dbg_draws;
     id<MTLBuffer> dbg_vb; /* the vertex buffer the guest last bound at index 0, and where in it */
     NSUInteger dbg_vb_off;
+    /* One line per big pass, printed when the pass ends: its draws, its scissor, first draw's vertices, textures. */
+    uint32_t p_draws, p_nsc, p_scr[2][4], p_texN, p_tex[12][3];
+    BOOL p_reported, p_havev, p_scissor_warned;
+    float p_vtx[8];
+    /* Compute dispatches that sample a wide texture (the wallpaper is decoded and composited by kernels too). */
+    BOOL comp_big;
+    uint32_t comp_seq;
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
@@ -1392,6 +1399,7 @@ typedef struct {
 #define U64(off) ({ uint64_t _v; memcpy(&_v, r.p + (off), 8); _v; })
 
 - (id<MTLRenderCommandEncoder>)beginPass:(Rec)r task:(uint32_t)task commandBuffer:(id<MTLCommandBuffer>)cb {
+    [self summarizePass];
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
 #define ATTACH(a, o)                                                 \
     do {                                                             \
@@ -1510,6 +1518,7 @@ typedef struct {
         static int bigseq, bigtold;
         pass_id = pass_big ? ++bigseq : 0;
         pass_wp = NO, pass_wp_told = NO, pass_dbg_draws = 0;
+        p_draws = 0, p_nsc = 0, p_texN = 0, p_havev = NO, p_reported = NO;
         if (pass_big && bigtold++ < 60) {
             MTLClearColor cc = d.colorAttachments[0].clearColor;
             fprintf(stderr, "hengevm: pvg-metal: large pass %d: c0 %ux%u fmt %lu ref %u obj %s surf %llu screen %d (on %llu) load %lu store %lu clear %.2f %.2f %.2f %.2f\n",
@@ -1549,6 +1558,21 @@ typedef struct {
     else [(id<MTLComputeCommandEncoder>)e useHeaps:list count:have];
 }
 
+- (void)summarizePass {
+    if (!pass_big || p_reported) return;
+    p_reported = YES;
+    if (!p_draws) return;
+    static int told;
+    if (told++ >= 400) return;
+    fprintf(stderr, "hengevm: pvg-metal: passsum %d: c0 %ux%u draws %u", pass_id, pass_c0w, pass_c0h, p_draws);
+    for (uint32_t i = 0; i < p_nsc && i < 2; i++)
+        fprintf(stderr, " sc%u %u,%u %ux%u", i, p_scr[i][0], p_scr[i][1], p_scr[i][2], p_scr[i][3]);
+    if (p_havev) fprintf(stderr, " v %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f", p_vtx[0], p_vtx[1], p_vtx[2], p_vtx[3], p_vtx[4], p_vtx[5], p_vtx[6], p_vtx[7]);
+    fprintf(stderr, " t");
+    for (uint32_t i = 0; i < p_texN; i++) fprintf(stderr, " %ux%u:s%u", p_tex[i][0], p_tex[i][1], p_tex[i][2]);
+    fprintf(stderr, "\n");
+}
+
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162;
     if (!pipeline_set && draw) return;
@@ -1562,6 +1586,13 @@ typedef struct {
             for (int i = 0; i < 12; i++) fprintf(stderr, " %g", f[i]);
         }
         fprintf(stderr, "\n");
+    }
+    if (draw && pass_big) {
+        p_draws++;
+        if (!p_havev && dbg_vb && dbg_vb.length >= 32 && dbg_vb.storageMode != MTLStorageModePrivate && dbg_vb.contents && dbg_vb_off + 32 <= dbg_vb.length) {
+            memcpy(p_vtx, (const uint8_t *)dbg_vb.contents + dbg_vb_off, 32);
+            p_havev = YES;
+        }
     }
     if (tracing && draw) fprintf(stderr, "trace:  draw tag %u\n", tag);
     switch (tag) {
@@ -1635,6 +1666,16 @@ typedef struct {
         }
         for (uint32_t i = 0; i < count; i++) {
             HvObject *xo = [self object:U32(8 + i * 4) task:task];
+            if (pass_big && p_texN < 12) {
+                id<MTLTexture> tx = strong[i];
+                BOOL dup = NO;
+                for (uint32_t k = 0; k < p_texN; k++) if (p_tex[k][0] == (uint32_t)tx.width && p_tex[k][1] == (uint32_t)tx.height) dup = YES;
+                if (!dup) {
+                    p_tex[p_texN][0] = (uint32_t)tx.width, p_tex[p_texN][1] = (uint32_t)tx.height;
+                    p_tex[p_texN][2] = xo && xo->surface ? xo->surface->surface_w : 0;
+                    p_texN++;
+                }
+            }
             if (xo && xo->surface && (xo->surface->surface_w >= 2048 || xo->surface->surface_h >= 2048)) {
                 pass_wp = YES;
                 if (!pass_wp_told++) {
@@ -1663,6 +1704,10 @@ typedef struct {
     case 117: {
         MTLScissorRect s;
         memcpy(&s, r.p, sizeof s);
+        if (pass_big) {
+            if (p_nsc < 2) p_scr[p_nsc][0] = (uint32_t)s.x, p_scr[p_nsc][1] = (uint32_t)s.y, p_scr[p_nsc][2] = (uint32_t)s.width, p_scr[p_nsc][3] = (uint32_t)s.height;
+            p_nsc++;
+        }
         if (pass_big && (s.width < pass_c0w || s.height < pass_c0h)) { /* a scissor that leaves part of its target alone */
             static int told;
             if (told++ < 60) fprintf(stderr, "hengevm: pvg-metal: large pass %d scissor %lu %lu %lu %lu (c0 %ux%u, SHRINKS)\n",
@@ -2011,6 +2056,7 @@ typedef struct {
         id state = [self get:U32(0) task:task];
         if (state) [e setComputePipelineState:state];
         pipeline_set = state != nil;
+        comp_big = NO, comp_seq++;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
         break;
     }
@@ -2049,11 +2095,17 @@ typedef struct {
             strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
-        if (tracing) for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             id<MTLTexture> x = strong[i];
             HvObject *xo = [self object:U32(8 + i * 4) task:task];
-            fprintf(stderr, "trace:  ctex %u ref %u %lux%lu fmt %lu type %u surface %s\n", index + i, U32(8 + i * 4), (unsigned long)x.width,
+            if (tracing) fprintf(stderr, "trace:  ctex %u ref %u %lux%lu fmt %lu type %u surface %s\n", index + i, U32(8 + i * 4), (unsigned long)x.width,
                     (unsigned long)x.height, (unsigned long)x.pixelFormat, xo ? xo->entry[0] & 0xff : 0, xo && xo->surface ? "yes" : "no");
+            if ((x.width >= 1500 || (xo && xo->surface && xo->surface->surface_w >= 1500))) {
+                comp_big = YES;
+                static int told;
+                if (told++ < 25) fprintf(stderr, "hengevm: pvg-metal: ctex %u ref %u %lux%lu fmt %lu s%u\n", comp_seq, U32(8 + i * 4), (unsigned long)x.width,
+                                         (unsigned long)x.height, (unsigned long)x.pixelFormat, xo && xo->surface ? xo->surface->surface_w : 0);
+            }
         }
         [e setTextures:items withRange:NSMakeRange(index, count)];
         break;
@@ -2076,6 +2128,11 @@ typedef struct {
         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
         if (tracing) fprintf(stderr, "trace:  dispatch %u %lux%lux%lu by %lux%lux%lu\n", tag, (unsigned long)a.width, (unsigned long)a.height,
                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
+        if (comp_big) {
+            static int told;
+            if (told++ < 80) fprintf(stderr, "hengevm: pvg-metal: cdsp %u: %lux%lux%lu by %lux%lux%lu\n", comp_seq, (unsigned long)a.width, (unsigned long)a.height,
+                                      (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
+        }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
         else [e dispatchThreads:a threadsPerThreadgroup:b];
         break;
@@ -2338,7 +2395,7 @@ typedef struct {
         }
         uint32_t type = info & 0xff, cont = (info >> 8) & 0xff, more = (info >> 16) & 0xff;
         if (p + seglen < end) end = p + seglen;
-        if (!cont && e) { [e endEncoding]; e = nil; }
+        if (!cont && e) { [e endEncoding]; e = nil; [self summarizePass]; }
         if (type > 2) {
             const uint8_t *q = p;
             while (q + 8 <= end) {
@@ -2381,9 +2438,10 @@ typedef struct {
             [self complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
             failed++;
         }
-        if (!more && e) { [e endEncoding]; e = nil; }
+        if (!more && e) { [e endEncoding]; e = nil; [self summarizePass]; }
     }
     if (e) [e endEncoding];
+    [self summarizePass];
     if (sync_after) { /* the guest wants these back as soon as this is done */
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
