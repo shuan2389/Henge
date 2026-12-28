@@ -50,6 +50,16 @@ struct Trackpad: UIViewRepresentable {
             addInteraction(UIPointerInteraction(delegate: self))
         }
 
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { HardwareTrackpadScroll.shared.attach(to: window) }
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            if newWindow == nil, let window { HardwareTrackpadScroll.shared.detach(from: window) }
+            super.willMove(toWindow: newWindow)
+        }
+
         /// Over the Mac there is only the Mac's pointer, if iPadOS hasn't locked its own away.
         func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? { .hidden() }
 
