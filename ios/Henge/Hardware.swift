@@ -283,54 +283,57 @@ final class HardwareMouse {
         let vertical = way * Self.wheelUnits(verticalRaw, scale: scale)
         if scrollsLogged < 24 {
             scrollsLogged += 1
-            HengeLog.log("input", "scroll raw: \(first), \(second); sideways: \(sideways); units: \(vertical)")
+            HengeLog.log("input", "scroll raw: \(first), \(second); sideways: \(sideways); units: \(vertical); pan \(panOn ? "on" : "off")")
         }
-        if horizontalChanged && !mostlyVertical { pan(sideways) }
+        if horizontalChanged && !mostlyVertical { pan(second) }
         if vertical != 0 { henge_vm_mouse_scroll(0, vertical) }
     }
 
-    /* Two fingers on the emulated pad, while a sideways swipe goes on. Ids 4 and 5: the touch surface on the iPad's
-       screen hands out 1, 2, 3 first, so these are free unless four fingers are on it. */
+    /* Two fingers on the emulated pad, while a sideways swipe goes on. The pad's second axis is a position: it grows
+       as the fingers travel and goes back to 0 when they lift, so the fingers on the emulated pad are put where the
+       axis says and come up when it does. Ids 6 and 7: the touch surface on the iPad's screen hands out 1 to 5. */
     private var panOn = false
     private var panX: CGFloat = 0
-    private var panTravel: Float = 0
-    private var panEnd: DispatchWorkItem?
-    private static let panIDs: (Int32, Int32) = (4, 5)
+    private var panPeak: Float = 0
+    private static let panIDs: (Int32, Int32) = (6, 7)
     private static let padW: Int32 = 8134, padH: Int32 = 5206
 
     private static func stamp() -> UInt32 { UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000) }
 
-    private func pan(_ sideways: Float) {
-        panTravel += abs(sideways)
+    private func pan(_ second: Float) {
         let cy = CGFloat(Self.padH) / 2, cx = CGFloat(Self.padW) / 2
+        if second == 0 { /* the fingers lifted: the gesture ends here */
+            endPan()
+            return
+        }
+        panPeak = max(panPeak, abs(second))
+        let x = min(max(cx + CGFloat(second) * 650, cx - 2600), cx + 2600)
+        let ts = Self.stamp()
         if !panOn {
-            // A twitch is not a swipe, and two fingers that tap would be a right click: wait for real travel.
-            guard panTravel > 1.5 else { return }
+            guard panPeak > 0.08 else { return } /* a twitch is not a swipe: a two-finger tap must stay a right click */
             panOn = true
-            panX = 0
-            let ts = Self.stamp()
-            henge_vm_touch(Self.panIDs.0, 0, Int32(cx - 320), Int32(cy), ts)
-            henge_vm_touch(Self.panIDs.1, 0, Int32(cx + 320), Int32(cy), ts)
+            henge_vm_touch(Self.panIDs.0, 0, Int32(x - 320), Int32(cy), ts)
+            henge_vm_touch(Self.panIDs.1, 0, Int32(x + 320), Int32(cy), ts)
+            henge_vm_touch_frame(ts)
+        } else {
+            henge_vm_touch(Self.panIDs.0, 1, Int32(x - 320), Int32(cy), ts)
+            henge_vm_touch(Self.panIDs.1, 1, Int32(x + 320), Int32(cy), ts)
             henge_vm_touch_frame(ts)
         }
-        panX += CGFloat(sideways) * 260
-        let x = min(max(cx + panX, 500), CGFloat(Self.padW) - 500)
-        let ts = Self.stamp()
-        henge_vm_touch(Self.panIDs.0, 1, Int32(x - 320), Int32(cy), ts)
-        henge_vm_touch(Self.panIDs.1, 1, Int32(x + 320), Int32(cy), ts)
-        henge_vm_touch_frame(ts)
+        panX = x
         panEnd?.cancel()
         let end = DispatchWorkItem { [weak self] in self?.endPan() }
         panEnd = end
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: end)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: end)
     }
 
     /// The fingers come up once the swipe has stopped, which is what ends the gesture in the guest.
     private func endPan() {
-        guard panOn else { return }
+        panEnd?.cancel()
+        panEnd = nil
+        guard panOn else { panPeak = 0; return }
         panOn = false
-        panTravel = 0
-        panX = 0
+        panPeak = 0
         let ts = Self.stamp()
         henge_vm_touch(Self.panIDs.0, 2, 0, 0, ts)
         henge_vm_touch(Self.panIDs.1, 2, 0, 0, ts)
