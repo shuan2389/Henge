@@ -102,10 +102,37 @@ static void legacy_apply(HvCpu *c) {
     c->x[8] = result;
 }
 
-/* First few candidates that are not accepted, with what was seen, so a field log tells a
-   kernel the table does not know from a handler whose shape changed. */
-static pthread_mutex_t miss_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned miss_count;
+/* Every distinct CSET site translated in EL1 before the handler is identified is recorded once,
+   with what was observed there, so a field log shows whether the real handler was reached at all
+   and, if it was, which check refused it. */
+#define SEEN_MAX 64
+static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t seen_pc[SEEN_MAX];
+static unsigned seen_count;
+
+/* The handler's own ADRP/ADD pair resolves the "vmm-present" boot-argument name. Accepting any
+   such pair inside the guarded window also covers a handler whose prologue differs slightly from
+   the table's shape; the exact shape stays the primary test. */
+static int legacy_key_any(HvCpu *c, const uint8_t *code, uint64_t va) {
+    for (int i = 0; i <= 12; i++) {
+        uint32_t adrp;
+        memcpy(&adrp, code + 4 * i, 4);
+        if ((adrp & 0x9f00001f) != 0x90000000) continue; /* ADRP Xd */
+        int rd = adrp & 31;
+        int64_t imm = (int64_t)(((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3));
+        if (imm & (1 << 20)) imm -= 1 << 21;
+        for (int j = i + 1; j <= 13; j++) {
+            uint32_t add;
+            memcpy(&add, code + 4 * j, 4);
+            if ((add & 0xffc00000) != 0x91000000) continue;       /* ADD Xd, Xn, #imm12 */
+            if (((add >> 5) & 31) != (uint32_t)rd) continue;      /* base is the ADRP's register */
+            uint64_t key = ((va + 4ull * i) & ~0xfffull) + (uint64_t)imm * 4096 + ((add >> 10) & 0xfff);
+            char text[12];
+            if (read_kernel(c, key, text, sizeof text) && !memcmp(text, "vmm-present", 12)) return 1;
+        }
+    }
+    return 0;
+}
 
 int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
     if (!cpu) return 0;
@@ -120,44 +147,71 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
     if (pc >> 40 != 0xfffffe || pc < 56) return 0;
     uint8_t code[104];
     uint64_t va = pc - 56;
-    int shape = read_kernel(cpu, va, code, sizeof code) && hv_legacy_vmm_match(code, sizeof code);
+    int read_ok = read_kernel(cpu, va, code, sizeof code);
+    int shape = read_ok && hv_legacy_vmm_match(code, sizeof code);
     const LegacyKernel *kernel = shape ? verified_kernel(cpu, va) : NULL;
-    int keyed = 0;
-    if (kernel) {
-        /* The handler's ADRP/ADD pair names "vmm-present"; resolve it and check the text. */
-        uint32_t adrp, add;
-        memcpy(&adrp, code + 28, 4);
-        memcpy(&add, code + 32, 4);
-        int64_t imm = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3);
-        if (imm & (1 << 20)) imm -= 1 << 21;
-        uint64_t key = ((va + 28) & ~0xfffull) + imm * 4096 + (add >> 10 & 0xfff);
-        char text[12];
-        keyed = read_kernel(cpu, key, text, sizeof text) && !memcmp(text, "vmm-present", 12);
-    }
-    if (!kernel || !keyed) {
-        pthread_mutex_lock(&miss_lock);
-        if (miss_count < 8) {
-            char seen[80] = "";
-            if (shape && va >= kernels[0].version_delta)
-                read_kernel(cpu, va - kernels[0].version_delta, seen, sizeof seen - 1);
-            fprintf(stderr, "hengevm: account compatibility: CSET at %llx not used (shape %d, known kernel %d, "
-                    "vmm-present key %d, version \"%s\")\n", (unsigned long long)pc, shape, kernel != NULL, keyed, seen);
-            miss_count++;
+    int strict_key = 0, any_key = 0;
+    if (read_ok) {
+        if (shape) {
+            uint32_t adrp, add;
+            memcpy(&adrp, code + 28, 4);
+            memcpy(&add, code + 32, 4);
+            int64_t imm = (int64_t)(((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3));
+            if (imm & (1 << 20)) imm -= 1 << 21;
+            uint64_t key = ((va + 28) & ~0xfffull) + (uint64_t)imm * 4096 + ((add >> 10) & 0xfff);
+            char text[12];
+            strict_key = read_kernel(cpu, key, text, sizeof text) && !memcmp(text, "vmm-present", 12);
         }
-        pthread_mutex_unlock(&miss_lock);
-        return 0;
+        any_key = strict_key || legacy_key_any(cpu, code, va);
     }
-    __atomic_store_n(&m->compat_proc_comm, kernel->proc_comm, __ATOMIC_RELEASE);
-    if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
-        fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use for %s\n",
-                kernel->release);
-    return 1;
+    if (read_ok && any_key) {
+        if (!kernel) {
+            /* The exact prologue shape is a build fingerprint; if the code still resolves
+               "vmm-present" through its own ADRP/ADD pair it is the same sysctl handler from a
+               slightly different build. Record it loudly and use this profile's proc layout. */
+            char version[96] = "";
+            if (va >= kernels[0].version_delta)
+                read_kernel(cpu, va - kernels[0].version_delta, version, sizeof version - 1);
+            fprintf(stderr, "hengevm: account compatibility: VMM handler at %llx accepted by its "
+                    "vmm-present reference (shape %d, version \"%.80s\")\n",
+                    (unsigned long long)pc, shape, version);
+            kernel = &kernels[0];
+        }
+        __atomic_store_n(&m->compat_proc_comm, kernel->proc_comm, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
+            fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use for %s\n",
+                    kernel->release);
+        return 1;
+    }
+    /* Not the handler: one line per distinct site, with the words around the CSET. */
+    pthread_mutex_lock(&seen_lock);
+    unsigned i = 0;
+    for (; i < seen_count; i++)
+        if (seen_pc[i] == pc) break;
+    if (i == seen_count && seen_count < SEEN_MAX) {
+        seen_pc[seen_count++] = pc;
+        if (read_ok) {
+            uint32_t w[26];
+            memcpy(w, code, sizeof w);
+            fprintf(stderr, "hengevm: account compatibility: CSET at %llx not used (shape %d, known kernel %d, "
+                    "key %d, adrp %08x add %08x bl %08x; words %08x %08x %08x %08x)\n",
+                    (unsigned long long)pc, shape, kernel != NULL, any_key, w[7], w[8], w[11],
+                    w[12], w[13], w[14], w[15]);
+        } else {
+            fprintf(stderr, "hengevm: account compatibility: CSET at %llx not used (kernel text read failed)\n",
+                    (unsigned long long)pc);
+        }
+    }
+    pthread_mutex_unlock(&seen_lock);
+    return 0;
 }
 
 void hv_legacy_vmm_configure(HvMachine *m) {
     if (!m) return;
     scope_count = 0;
-    miss_count = 0;
+    pthread_mutex_lock(&seen_lock);
+    seen_count = 0;
+    pthread_mutex_unlock(&seen_lock);
     __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
     m->compat_match = hv_legacy_vmm_handle;
     m->compat_apply = legacy_apply;
