@@ -91,6 +91,12 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint32_t first;
     uint32_t surface_w, surface_h, fourcc; /* its own, whatever views the guest makes of it */
     id<MTLTexture> scanout; /* the same pixels, as the display reads them */
+    /* A surface whose rows are not in the alignment Metal asks for: the same pixels on rows of our own, copied
+       from the guest whenever it changed them. Small UI surfaces only (menu bar bits, icons, hint text). */
+    id<MTLBuffer> staging;
+    uint64_t staging_guest_row, staging_row, staging_bytes, staging_hash;
+    uint32_t staging_offset, staging_h;
+    BOOL empty_texture, told_empty; /* a texture bound with nothing behind it: what draws from it reads garbage */
     /* Multi-plane surfaces cannot sit on a buffer: a real IOSurface, kept up to date from the guest's pages. */
     IOSurfaceRef iosurface;
     uint64_t alloc, content_hash;
@@ -152,6 +158,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double encode_time, gpu_wait_time;
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
+    BOOL pass_screen; /* the open pass draws into what the display shows */
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
@@ -246,6 +253,28 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
                                 (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, offset, (unsigned long)length);
     }
     return ok;
+}
+
+/* A surface whose rows are not aligned the way Metal asks cannot be made into a texture at all, and the guest draws
+   from it all the same: those bits came out as whatever an empty texture reads as (the magenta block a sheet leaves
+   where its text belongs). Keep the same pixels on rows of our own instead, and copy them over whenever the guest
+   has written the surface again: a hash of the rows says whether it has, so what the GPU drew into it survives. */
+static void staging_upload(HvObject *o) {
+    if (!o->staging || !o->surface || !o->surface->object) return;
+    id<MTLBuffer> from = (id<MTLBuffer>)o->surface->object;
+    if (from.storageMode == MTLStorageModePrivate || !from.contents || !o->staging.contents) return;
+    if (o->staging_offset + o->staging_guest_row * o->staging_h > from.length) return;
+    const uint8_t *src = (const uint8_t *)from.contents + o->staging_offset;
+    uint8_t *dst = (uint8_t *)o->staging.contents;
+    uint64_t hash = 1469598103934665603ull;
+    for (uint32_t y = 0; y < o->staging_h; y++) {
+        const uint8_t *p = src + o->staging_guest_row * y;
+        for (uint64_t i = 0; i < o->staging_bytes; i++) { hash ^= p[i]; hash *= 1099511628211ull; }
+    }
+    if (hash == o->staging_hash) return;
+    o->staging_hash = hash;
+    for (uint32_t y = 0; y < o->staging_h; y++)
+        memcpy(dst + o->staging_row * y, src + o->staging_guest_row * y, (size_t)o->staging_bytes);
 }
 
 static double now_seconds(void) {
@@ -1120,10 +1149,43 @@ static void sync_iosurface(HvObject *s) {
     }
     else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
         o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+    if (!o->object && !surface->iosurface) {
+        /* The guest's rows are 16-byte aligned and Metal asks for more on this GPU: put the same pixels on rows of ours. */
+        NSUInteger bpp = pixel_bytes(t.pixelFormat);
+        NSUInteger align = bpp ? [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat] : 0;
+        uint64_t bytes = (uint64_t)t.width * bpp, length = ((id<MTLBuffer>)surface->object).length;
+        if (bpp && t.sampleCount == 1 && t.textureType == MTLTextureType2D) {
+            if (!align) align = 64;
+            uint64_t row = (bytes + align - 1) / align * align, need = row * t.height;
+            if (need && need <= (64ull << 20) && surface->first + need <= length) {
+                t.storageMode = MTLStorageModeShared;
+                id<MTLBuffer> stage = [device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+                if (stage) {
+                    o->staging = stage, o->staging_offset = surface->first, o->staging_h = t.height;
+                    o->staging_guest_row = surface->row, o->staging_row = row, o->staging_bytes = bytes, o->staging_hash = 0;
+                    o->object = [stage newTextureWithDescriptor:t offset:0 bytesPerRow:row];
+                    if (!o->object) o->staging = nil;
+                    else {
+                        static int told;
+                        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: %lux%lu format %lu onto rows of %llu (the guest's %llu Metal will not take)\n",
+                                                h.mapping, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, surface->row);
+                    }
+                }
+            }
+        }
+    }
     if (!o->object) {
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModePrivate;
         o->object = [device newTextureWithDescriptor:t]; /* something to bind: it stays empty */
+        o->empty_texture = YES, o->told_empty = NO;
+    }
+    /* A view that covers part of a wide surface: if the guest draws the wallpaper through one, the rest of the screen
+       keeps whatever was cleared into it. */
+    if (o->object && surface->surface_w >= 512 && t.width < surface->surface_w) {
+        static int told;
+        if (told++ < 6) fprintf(stderr, "hengevm: pvg-metal: surface %llu: a view %lux%lu of a %ux%u surface, format %lu\n", h.mapping,
+                                (unsigned long)t.width, (unsigned long)t.height, surface->surface_w, surface->surface_h, (unsigned long)t.pixelFormat);
     }
     if (!plane) mapped_textures[@(h.mapping)] = o->object;
 }
@@ -1195,6 +1257,19 @@ static void sync_iosurface(HvObject *s) {
 - (id)get:(uint32_t)ref task:(uint32_t)task {
     HvObject *o = [self object:ref task:task];
     return o ? o->object : nil;
+}
+
+/* A texture to bind: one that lives on a copy of ours is brought up to date first, and one with nothing behind it says
+   so once, since whatever draws from it reads garbage. */
+- (id<MTLTexture>)bindable:(uint32_t)ref task:(uint32_t)task {
+    HvObject *o = [self object:ref task:task];
+    if (!o) return nil;
+    if (o->staging) staging_upload(o);
+    if (o->empty_texture && !o->told_empty) {
+        o->told_empty = YES;
+        [self complain:[NSString stringWithFormat:@"a draw samples a texture with nothing behind it (surface %llu)", o->on_mapping]];
+    }
+    return o->object;
 }
 
 /* The object's guest memory as a buffer, once it has some. */
@@ -1404,6 +1479,7 @@ typedef struct {
         HvObject *co = [self object:U32(0x4c) task:task];
         fprintf(stderr, "trace: pass c0 ref %u %lux%lu fmt %lu load %lu store %lu clear %.2f %.2f %.2f %.2f surface %s heap %d\n", U32(0x4c), (unsigned long)c0.width, (unsigned long)c0.height, (unsigned long)c0.pixelFormat, (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha, co && co->surface ? "yes" : "no", c0.heap != nil);
     }
+    pass_screen = d.colorAttachments[0].texture && d.colorAttachments[0].texture == screen_tex;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     if (!e) {
         NSMutableString *m = [NSMutableString stringWithString:@"no render encoder:"];
@@ -1499,7 +1575,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         if (tracing) for (uint32_t i = 0; i < count; i++) {
@@ -1517,7 +1593,7 @@ typedef struct {
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         [e setFragmentSamplerStates:items withRange:NSMakeRange(index, count)];
@@ -1526,6 +1602,11 @@ typedef struct {
     case 117: {
         MTLScissorRect s;
         memcpy(&s, r.p, sizeof s);
+        if (pass_screen) { /* HV_PVG_SCREENRULER: what a pass that paints the screen itself covers */
+            static int told;
+            if (told++ < 24) fprintf(stderr, "hengevm: pvg-metal: screen pass scissor %lu %lu %lu %lu\n",
+                                     (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height);
+        }
         [e setScissorRect:s];
         if (tracing) fprintf(stderr, "trace:  scissor %lu %lu %lu %lu\n", (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height);
         break;
@@ -1533,6 +1614,10 @@ typedef struct {
     case 130: {
         MTLViewport v;
         memcpy(&v, r.p, sizeof v);
+        if (pass_screen) {
+            static int told;
+            if (told++ < 24) fprintf(stderr, "hengevm: pvg-metal: screen pass viewport %.0f %.0f %.0f %.0f\n", v.originX, v.originY, v.width, v.height);
+        }
         [e setViewport:v];
         break;
     }
@@ -1580,7 +1665,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         [e setVertexTextures:items withRange:NSMakeRange(index, count)];
@@ -1592,7 +1677,7 @@ typedef struct {
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         [e setVertexSamplerStates:items withRange:NSMakeRange(index, count)];
@@ -1605,7 +1690,7 @@ typedef struct {
         id strong[16];
         float lo[16], hi[16];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
             memcpy(&lo[i], r.p + 8 + count * 4 + i * 4, 4);
             memcpy(&hi[i], r.p + 8 + count * 8 + i * 4, 4);
@@ -1882,7 +1967,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         if (tracing) for (uint32_t i = 0; i < count; i++) {
@@ -1900,7 +1985,7 @@ typedef struct {
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
         }
         [e setSamplerStates:items withRange:NSMakeRange(index, count)];
