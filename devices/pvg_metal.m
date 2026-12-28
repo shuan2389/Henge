@@ -159,6 +159,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
     BOOL pass_screen; /* the open pass draws into what the display shows */
+    BOOL pass_big; /* the open pass targets a surface as wide as the screen or wider: what could paint the display */
+    uint32_t pass_c0w, pass_c0h, pass_id;
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
@@ -1497,7 +1499,19 @@ typedef struct {
     }
     {   /* the pass that paints what the display shows: a view of the screen's own surface, not the scanout object */
         HvObject *c0 = d.colorAttachments[0].texture && U32(0x4c) ? [self object:U32(0x4c) task:task] : nil;
+        id<MTLTexture> c0t = d.colorAttachments[0].texture;
         pass_screen = c0 && c0->surface && c0->surface == [self currentSurface:on_screen];
+        pass_c0w = c0t ? (uint32_t)c0t.width : 0, pass_c0h = c0t ? (uint32_t)c0t.height : 0;
+        pass_big = c0t && pass_c0w >= 1500 && pass_c0h >= 900;
+        static int bigseq, bigtold;
+        pass_id = pass_big ? ++bigseq : 0;
+        if (pass_big && bigtold++ < 60) {
+            MTLClearColor cc = d.colorAttachments[0].clearColor;
+            fprintf(stderr, "hengevm: pvg-metal: large pass %d: c0 %ux%u fmt %lu ref %u obj %s surf %llu screen %d (on %llu) load %lu store %lu clear %.2f %.2f %.2f %.2f\n",
+                    pass_id, pass_c0w, pass_c0h, (unsigned long)c0t.pixelFormat, U32(0x4c), c0 ? "yes" : "no",
+                    c0 && c0->surface ? (unsigned long long)c0->on_mapping : 0ull, pass_screen, (unsigned long long)on_screen,
+                    (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha);
+        }
     }
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     if (!e) {
@@ -1581,14 +1595,14 @@ typedef struct {
             }
             fprintf(stderr, "\n");
         }
-        if (tag == 125 && pass_screen && index == 0 && count >= 1 && strong[0]) {
-            /* What the screen's own draws are given: the corners of what they paint (HV_PVG_SCREENRULER). */
+        if (tag == 125 && pass_big && index == 0 && count >= 1 && strong[0]) {
+            /* What a pass that could paint the screen is given: the corners of what it paints. */
             static int told;
             id<MTLBuffer> vb = (id<MTLBuffer>)strong[0];
-            if (told++ < 8 && vb.storageMode != MTLStorageModePrivate && vb.contents && offsets[0] < vb.length) {
+            if (told++ < 16 && vb.storageMode != MTLStorageModePrivate && vb.contents && offsets[0] < vb.length) {
                 const float *f = (const float *)((const uint8_t *)vb.contents + offsets[0]);
                 NSUInteger nf = MIN((vb.length - offsets[0]) / 4, (NSUInteger)32);
-                fprintf(stderr, "hengevm: pvg-metal: screen pass vertices:");
+                fprintf(stderr, "hengevm: pvg-metal: large pass %d vertices (len %lu off %lu):", pass_id, (unsigned long)vb.length, (unsigned long)offsets[0]);
                 for (NSUInteger k = 0; k < nf; k++) fprintf(stderr, " %g", f[k]);
                 fprintf(stderr, "\n");
             }
@@ -1633,10 +1647,11 @@ typedef struct {
     case 117: {
         MTLScissorRect s;
         memcpy(&s, r.p, sizeof s);
-        if (pass_screen) { /* HV_PVG_SCREENRULER: what a pass that paints the screen itself covers */
+        if (pass_big) { /* what a pass that could paint the screen itself covers */
             static int told;
-            if (told++ < 24) fprintf(stderr, "hengevm: pvg-metal: screen pass scissor %lu %lu %lu %lu\n",
-                                     (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height);
+            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d scissor %lu %lu %lu %lu (c0 %ux%u, shrinks %s)\n",
+                                     pass_id, (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height, pass_c0w, pass_c0h,
+                                     s.width < pass_c0w ? "WIDTH" : "no");
         }
         [e setScissorRect:s];
         if (tracing) fprintf(stderr, "trace:  scissor %lu %lu %lu %lu\n", (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height);
@@ -1645,9 +1660,10 @@ typedef struct {
     case 130: {
         MTLViewport v;
         memcpy(&v, r.p, sizeof v);
-        if (pass_screen) {
+        if (pass_big) {
             static int told;
-            if (told++ < 24) fprintf(stderr, "hengevm: pvg-metal: screen pass viewport %.0f %.0f %.0f %.0f\n", v.originX, v.originY, v.width, v.height);
+            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d viewport %.0f %.0f %.0f %.0f (c0 %ux%u, shrinks %s)\n",
+                                     pass_id, v.originX, v.originY, v.width, v.height, pass_c0w, pass_c0h, v.width < pass_c0w ? "WIDTH" : "no");
         }
         [e setViewport:v];
         break;
@@ -1682,11 +1698,24 @@ typedef struct {
     case 119: [e setStencilFrontReferenceValue:U32(0) backReferenceValue:U32(4)]; break;
     case 118: { /* a header, then the rectangles */
         uint32_t head = r.size % sizeof(MTLScissorRect), n = (r.size - head) / sizeof(MTLScissorRect);
+        if (pass_big) {
+            const MTLScissorRect *rr = (const MTLScissorRect *)(r.p + head);
+            static int told;
+            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d scissors %u: %lu %lu %lu %lu (c0 %ux%u)\n",
+                                     pass_id, n, n ? (unsigned long)rr[0].x : 0ul, n ? (unsigned long)rr[0].y : 0ul,
+                                     n ? (unsigned long)rr[0].width : 0ul, n ? (unsigned long)rr[0].height : 0ul, pass_c0w, pass_c0h);
+        }
         if (n) [e setScissorRects:(const MTLScissorRect *)(r.p + head) count:n];
         break;
     }
     case 131: {
         uint32_t head = r.size % sizeof(MTLViewport), n = (r.size - head) / sizeof(MTLViewport);
+        if (pass_big) {
+            const MTLViewport *vv = (const MTLViewport *)(r.p + head);
+            static int told;
+            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d viewports %u: %.0f %.0f %.0f %.0f (c0 %ux%u)\n",
+                                     pass_id, n, n ? vv[0].originX : 0, n ? vv[0].originY : 0, n ? vv[0].width : 0, n ? vv[0].height : 0, pass_c0w, pass_c0h);
+        }
         if (n) [e setViewports:(const MTLViewport *)(r.p + head) count:n];
         break;
     }
