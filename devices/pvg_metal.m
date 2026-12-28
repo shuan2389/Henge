@@ -91,11 +91,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint32_t first;
     uint32_t surface_w, surface_h, fourcc; /* its own, whatever views the guest makes of it */
     id<MTLTexture> scanout; /* the same pixels, as the display reads them */
-    /* A surface whose rows are not in the alignment Metal asks for: the same pixels on rows of our own, copied
-       from the guest whenever it changed them. Small UI surfaces only (menu bar bits, icons, hint text). */
-    id<MTLBuffer> staging;
-    uint64_t staging_guest_row, staging_row, staging_bytes, staging_hash;
-    uint32_t staging_offset, staging_h;
+    /* A texture whose guest rows Metal will not take (they are 16-byte aligned, Metal asks 64 on this GPU): the same
+       pixels on rows of our own, copied over whenever the guest changed them. */
+    id<MTLBuffer> staging, staging_src;
+    uint64_t staging_guest_row, staging_row, staging_bytes, staging_hash, staging_offset;
+    uint32_t staging_h;
     BOOL empty_texture, told_empty; /* a texture bound with nothing behind it: what draws from it reads garbage */
     /* Multi-plane surfaces cannot sit on a buffer: a real IOSurface, kept up to date from the guest's pages. */
     IOSurfaceRef iosurface;
@@ -255,26 +255,58 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
     return ok;
 }
 
-/* A surface whose rows are not aligned the way Metal asks cannot be made into a texture at all, and the guest draws
-   from it all the same: those bits came out as whatever an empty texture reads as (the magenta block a sheet leaves
-   where its text belongs). Keep the same pixels on rows of our own instead, and copy them over whenever the guest
-   has written the surface again: a hash of the rows says whether it has, so what the GPU drew into it survives. */
+/* A texture whose guest rows Metal will not take is made over rows of our own; this keeps that copy in step with the
+   guest. A hash of the rows says whether the guest wrote them again, so what the GPU drew into the copy survives. */
 static void staging_upload(HvObject *o) {
-    if (!o->staging || !o->surface || !o->surface->object) return;
-    id<MTLBuffer> from = (id<MTLBuffer>)o->surface->object;
-    if (from.storageMode == MTLStorageModePrivate || !from.contents || !o->staging.contents) return;
-    if (o->staging_offset + o->staging_guest_row * o->staging_h > from.length) return;
+    if (!o->staging || !o->staging_src || !o->staging_src.contents || !o->staging.contents) return;
+    id<MTLBuffer> from = o->staging_src;
+    if (from.storageMode == MTLStorageModePrivate || !o->staging_guest_row || o->staging_offset >= from.length) return;
+    /* The buffer may hold less than row x height (the guest rounds its allotment down to a page): copy what is there. */
+    uint64_t rows = (from.length - o->staging_offset) / o->staging_guest_row;
+    if (rows > o->staging_h) rows = o->staging_h;
+    if (!rows) return;
     const uint8_t *src = (const uint8_t *)from.contents + o->staging_offset;
     uint8_t *dst = (uint8_t *)o->staging.contents;
     uint64_t hash = 1469598103934665603ull;
-    for (uint32_t y = 0; y < o->staging_h; y++) {
+    for (uint32_t y = 0; y < (uint32_t)rows; y++) {
         const uint8_t *p = src + o->staging_guest_row * y;
         for (uint64_t i = 0; i < o->staging_bytes; i++) { hash ^= p[i]; hash *= 1099511628211ull; }
     }
     if (hash == o->staging_hash) return;
     o->staging_hash = hash;
-    for (uint32_t y = 0; y < o->staging_h; y++)
+    for (uint32_t y = 0; y < (uint32_t)rows; y++)
         memcpy(dst + o->staging_row * y, src + o->staging_guest_row * y, (size_t)o->staging_bytes);
+}
+
+/* A texture over the guest's own rows, or over a row-aligned copy of them where Metal will not take those rows.
+   Metal will only put a linear texture on rows aligned to the GPU's minimum, and the guest's surfaces are aligned to
+   16: what would not be made used to be bound empty, and whatever sampled it read memory nobody had written. */
+static id<MTLTexture> texture_over_rows(id<MTLDevice> device, MTLTextureDescriptor *t, id<MTLBuffer> from, uint64_t offset, uint64_t row, HvObject *o) {
+    if (!from) return nil;
+    if (linear_texture_fits(device, t, offset, row, from.length))
+        return [from newTextureWithDescriptor:t offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row];
+    if (!o || t.sampleCount > 1 || t.textureType != MTLTextureType2D || !t.width || !t.height) return nil;
+    if (from.storageMode == MTLStorageModePrivate || offset >= from.length) return nil;
+    NSUInteger bpp = pixel_bytes(t.pixelFormat);
+    if (!bpp) return nil;
+    uint64_t bytes = (uint64_t)t.width * bpp;
+    if (row < bytes) return nil; /* a description its rows cannot hold: not one to copy */
+    NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
+    if (!align) align = 64;
+    uint64_t prow = (bytes + align - 1) / align * align, need = prow * t.height;
+    if (!need || need > (128ull << 20)) return nil;
+    t.storageMode = MTLStorageModeShared;
+    id<MTLBuffer> stage = [device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+    if (!stage) return nil;
+    id<MTLTexture> tex = [stage newTextureWithDescriptor:t offset:0 bytesPerRow:(NSUInteger)prow];
+    if (!tex) return nil;
+    o->staging = stage, o->staging_src = from;
+    o->staging_offset = offset, o->staging_guest_row = row, o->staging_row = prow;
+    o->staging_bytes = bytes, o->staging_h = t.height, o->staging_hash = 0;
+    static int told;
+    if (told++ < 12) fprintf(stderr, "hengevm: pvg-metal: %lux%lu format %lu onto rows of %llu (the guest's %llu Metal will not take)\n",
+                             (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, prow, row);
+    return tex;
 }
 
 static double now_seconds(void) {
@@ -817,7 +849,7 @@ static const HvMetallibTarget *hv_pvg_relabel_target(void) {
     t.usage |= MTLTextureUsageShaderRead;
     o->parent = b;
     o->follows = b, o->follows_generation = b->generation;
-    if (linear_texture_fits(device, t, h.offset, h.row, buffer.length)) o->object = [buffer newTextureWithDescriptor:t offset:h.offset bytesPerRow:h.row];
+    o->object = texture_over_rows(device, t, buffer, h.offset, h.row, o);
     if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed", (unsigned long)t.pixelFormat, h.row]];
 }
 
@@ -1140,6 +1172,15 @@ static void sync_iosurface(HvObject *s) {
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: texture %lux%lu format %lu on plane %u\n", h.mapping,
                                 (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, plane);
     }
+    /* A view that asks for more bytes a pixel than the surface's rows hold is a raw look at the same pixels: WebKit
+       and the wallpaper service make RGBA32Uint views of BGRA tiles. Make it in a format that fits those rows, so what
+       copies and samples it is the pixel data it means, not a texture no row could hold. */
+    NSUInteger want = surface->iosurface ? 0 : pixel_bytes(t.pixelFormat);
+    if (want && surface->surface_w && t.width == surface->surface_w) {
+        uint64_t four = (uint64_t)t.width * 4, eight = (uint64_t)t.width * 8;
+        if (want > 8 && surface->row >= eight && surface->row <= eight + 64) t.pixelFormat = MTLPixelFormatRGBA16Float;
+        else if (want > 4 && surface->row >= four && surface->row <= four + 64) t.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    }
     if (surface->iosurface) {
         o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
         if (!o->object) { /* video formats cannot be drawn into */
@@ -1147,33 +1188,8 @@ static void sync_iosurface(HvObject *s) {
             o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
         }
     }
-    else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
-        o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
-    if (!o->object && !surface->iosurface) {
-        /* The guest's rows are 16-byte aligned and Metal asks for more on this GPU: put the same pixels on rows of ours. */
-        NSUInteger bpp = pixel_bytes(t.pixelFormat);
-        NSUInteger align = bpp ? [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat] : 0;
-        uint64_t bytes = (uint64_t)t.width * bpp, length = ((id<MTLBuffer>)surface->object).length;
-        if (bpp && t.sampleCount == 1 && t.textureType == MTLTextureType2D) {
-            if (!align) align = 64;
-            uint64_t row = (bytes + align - 1) / align * align, need = row * t.height;
-            if (need && need <= (64ull << 20) && surface->first + need <= length) {
-                t.storageMode = MTLStorageModeShared;
-                id<MTLBuffer> stage = [device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
-                if (stage) {
-                    o->staging = stage, o->staging_offset = surface->first, o->staging_h = t.height;
-                    o->staging_guest_row = surface->row, o->staging_row = row, o->staging_bytes = bytes, o->staging_hash = 0;
-                    o->object = [stage newTextureWithDescriptor:t offset:0 bytesPerRow:row];
-                    if (!o->object) o->staging = nil;
-                    else {
-                        static int told;
-                        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: %lux%lu format %lu onto rows of %llu (the guest's %llu Metal will not take)\n",
-                                                h.mapping, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, surface->row);
-                    }
-                }
-            }
-        }
-    }
+    else
+        o->object = texture_over_rows(device, t, (id<MTLBuffer>)surface->object, surface->first, surface->row, o);
     if (!o->object) {
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModePrivate;
@@ -1479,7 +1495,10 @@ typedef struct {
         HvObject *co = [self object:U32(0x4c) task:task];
         fprintf(stderr, "trace: pass c0 ref %u %lux%lu fmt %lu load %lu store %lu clear %.2f %.2f %.2f %.2f surface %s heap %d\n", U32(0x4c), (unsigned long)c0.width, (unsigned long)c0.height, (unsigned long)c0.pixelFormat, (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha, co && co->surface ? "yes" : "no", c0.heap != nil);
     }
-    pass_screen = d.colorAttachments[0].texture && d.colorAttachments[0].texture == screen_tex;
+    {   /* the pass that paints what the display shows: a view of the screen's own surface, not the scanout object */
+        HvObject *c0 = d.colorAttachments[0].texture && U32(0x4c) ? [self object:U32(0x4c) task:task] : nil;
+        pass_screen = c0 && c0->surface && c0->surface == [self currentSurface:on_screen];
+    }
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     if (!e) {
         NSMutableString *m = [NSMutableString stringWithString:@"no render encoder:"];
@@ -1561,6 +1580,18 @@ typedef struct {
                 for (NSUInteger k = 0; k < nf; k++) fprintf(stderr, " %g", f[k]);
             }
             fprintf(stderr, "\n");
+        }
+        if (tag == 125 && pass_screen && index == 0 && count >= 1 && strong[0]) {
+            /* What the screen's own draws are given: the corners of what they paint (HV_PVG_SCREENRULER). */
+            static int told;
+            id<MTLBuffer> vb = (id<MTLBuffer>)strong[0];
+            if (told++ < 8 && vb.storageMode != MTLStorageModePrivate && vb.contents && offsets[0] < vb.length) {
+                const float *f = (const float *)((const uint8_t *)vb.contents + offsets[0]);
+                NSUInteger nf = MIN((vb.length - offsets[0]) / 4, (NSUInteger)32);
+                fprintf(stderr, "hengevm: pvg-metal: screen pass vertices:");
+                for (NSUInteger k = 0; k < nf; k++) fprintf(stderr, " %g", f[k]);
+                fprintf(stderr, "\n");
+            }
         }
         if (tag == 125) [e setVertexBuffers:buffers offsets:offsets withRange:range];
         else if (tag == 110) [e setFragmentBuffers:buffers offsets:offsets withRange:range];
