@@ -161,6 +161,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL pass_screen; /* the open pass draws into what the display shows */
     BOOL pass_big; /* the open pass targets a surface as wide as the screen or wider: what could paint the display */
     uint32_t pass_c0w, pass_c0h, pass_id;
+    BOOL pass_wp, pass_wp_told; /* the open pass has a big (>=2048) texture bound: it may be painting the wallpaper */
+    int pass_dbg_draws;
+    id<MTLBuffer> dbg_vb; /* the vertex buffer the guest last bound at index 0, and where in it */
+    NSUInteger dbg_vb_off;
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
@@ -1505,6 +1509,7 @@ typedef struct {
         pass_big = c0t && pass_c0w >= 1500 && pass_c0h >= 900;
         static int bigseq, bigtold;
         pass_id = pass_big ? ++bigseq : 0;
+        pass_wp = NO, pass_wp_told = NO, pass_dbg_draws = 0;
         if (pass_big && bigtold++ < 60) {
             MTLClearColor cc = d.colorAttachments[0].clearColor;
             fprintf(stderr, "hengevm: pvg-metal: large pass %d: c0 %ux%u fmt %lu ref %u obj %s surf %llu screen %d (on %llu) load %lu store %lu clear %.2f %.2f %.2f %.2f\n",
@@ -1547,6 +1552,17 @@ typedef struct {
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162;
     if (!pipeline_set && draw) return;
+    if (draw && pass_wp && pass_dbg_draws < 10) {
+        pass_dbg_draws++;
+        fprintf(stderr, "hengevm: pvg-metal: wp pass %d (c0 %ux%u) draw tag %u size %u:", pass_id, pass_c0w, pass_c0h, tag, r.size);
+        for (int i = 0; i < 8 && (i + 1) * 4 <= (int)r.size; i++) fprintf(stderr, " %u", U32((uint32_t)i * 4));
+        if (dbg_vb && dbg_vb.storageMode != MTLStorageModePrivate && dbg_vb.contents && dbg_vb_off + 32 <= dbg_vb.length) {
+            const float *f = (const float *)((const uint8_t *)dbg_vb.contents + dbg_vb_off);
+            fprintf(stderr, " vb@%lu:", (unsigned long)dbg_vb_off);
+            for (int i = 0; i < 12; i++) fprintf(stderr, " %g", f[i]);
+        }
+        fprintf(stderr, "\n");
+    }
     if (tracing && draw) fprintf(stderr, "trace:  draw tag %u\n", tag);
     switch (tag) {
     case 24: { /* {fence, stages} */
@@ -1595,24 +1611,13 @@ typedef struct {
             }
             fprintf(stderr, "\n");
         }
-        if (tag == 125 && pass_big && index == 0 && count >= 1 && strong[0]) {
-            /* What a pass that could paint the screen is given: the corners of what it paints. */
-            static int told;
-            id<MTLBuffer> vb = (id<MTLBuffer>)strong[0];
-            if (told++ < 16 && vb.storageMode != MTLStorageModePrivate && vb.contents && offsets[0] < vb.length) {
-                const float *f = (const float *)((const uint8_t *)vb.contents + offsets[0]);
-                NSUInteger nf = MIN((vb.length - offsets[0]) / 4, (NSUInteger)32);
-                fprintf(stderr, "hengevm: pvg-metal: large pass %d vertices (len %lu off %lu):", pass_id, (unsigned long)vb.length, (unsigned long)offsets[0]);
-                for (NSUInteger k = 0; k < nf; k++) fprintf(stderr, " %g", f[k]);
-                fprintf(stderr, "\n");
-            }
-        }
+        if (tag == 125 && index == 0 && count >= 1) { dbg_vb = (id<MTLBuffer>)strong[0]; dbg_vb_off = offsets[0]; }
         if (tag == 125) [e setVertexBuffers:buffers offsets:offsets withRange:range];
         else if (tag == 110) [e setFragmentBuffers:buffers offsets:offsets withRange:range];
         else [e setTileBuffers:buffers offsets:offsets withRange:range];
         break;
     }
-    case 126: [e setVertexBufferOffset:(NSUInteger)U64(4) atIndex:U32(0)]; break;
+    case 126: dbg_vb_off = (NSUInteger)U64(4); [e setVertexBufferOffset:(NSUInteger)U64(4) atIndex:U32(0)]; break;
     case 111: [e setFragmentBufferOffset:(NSUInteger)U64(4) atIndex:U32(0)]; break;
     case 114: case 161: { /* fragment, tile textures */
         uint32_t index = U32(0), count = U32(4);
@@ -1627,6 +1632,17 @@ typedef struct {
             id<MTLTexture> x = strong[i];
             HvObject *xo = [self object:U32(8 + i * 4) task:task];
             fprintf(stderr, "trace:  tex %u ref %u %lux%lu fmt %lu type %u swz %d%d%d%d surface %s heap %d valid %d\n", index + i, U32(8 + i * 4), (unsigned long)x.width, (unsigned long)x.height, (unsigned long)x.pixelFormat, xo ? xo->entry[0] & 0xff : 0, x.swizzle.red, x.swizzle.green, x.swizzle.blue, x.swizzle.alpha, xo && xo->surface ? "yes" : "no", x.heap != nil, xo ? xo->host_valid : 0);
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            HvObject *xo = [self object:U32(8 + i * 4) task:task];
+            if (xo && xo->surface && (xo->surface->surface_w >= 2048 || xo->surface->surface_h >= 2048)) {
+                pass_wp = YES;
+                if (!pass_wp_told++) {
+                    static int wtold;
+                    if (wtold++ < 30) fprintf(stderr, "hengevm: pvg-metal: wp pass %d (c0 %ux%u) fragment texture ref %u: %ux%u\n",
+                                              pass_id, pass_c0w, pass_c0h, U32(8 + i * 4), (unsigned long)((id<MTLTexture>)strong[i]).width, (unsigned long)((id<MTLTexture>)strong[i]).height);
+                }
+            }
         }
         if (tag == 114) [e setFragmentTextures:items withRange:NSMakeRange(index, count)];
         else [e setTileTextures:items withRange:NSMakeRange(index, count)];
@@ -1647,11 +1663,10 @@ typedef struct {
     case 117: {
         MTLScissorRect s;
         memcpy(&s, r.p, sizeof s);
-        if (pass_big) { /* what a pass that could paint the screen itself covers */
+        if (pass_big && (s.width < pass_c0w || s.height < pass_c0h)) { /* a scissor that leaves part of its target alone */
             static int told;
-            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d scissor %lu %lu %lu %lu (c0 %ux%u, shrinks %s)\n",
-                                     pass_id, (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height, pass_c0w, pass_c0h,
-                                     s.width < pass_c0w ? "WIDTH" : "no");
+            if (told++ < 60) fprintf(stderr, "hengevm: pvg-metal: large pass %d scissor %lu %lu %lu %lu (c0 %ux%u, SHRINKS)\n",
+                                     pass_id, (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height, pass_c0w, pass_c0h);
         }
         [e setScissorRect:s];
         if (tracing) fprintf(stderr, "trace:  scissor %lu %lu %lu %lu\n", (unsigned long)s.x, (unsigned long)s.y, (unsigned long)s.width, (unsigned long)s.height);
@@ -1660,10 +1675,10 @@ typedef struct {
     case 130: {
         MTLViewport v;
         memcpy(&v, r.p, sizeof v);
-        if (pass_big) {
+        if (pass_big && (v.width < pass_c0w || v.height < pass_c0h)) {
             static int told;
-            if (told++ < 40) fprintf(stderr, "hengevm: pvg-metal: large pass %d viewport %.0f %.0f %.0f %.0f (c0 %ux%u, shrinks %s)\n",
-                                     pass_id, v.originX, v.originY, v.width, v.height, pass_c0w, pass_c0h, v.width < pass_c0w ? "WIDTH" : "no");
+            if (told++ < 60) fprintf(stderr, "hengevm: pvg-metal: large pass %d viewport %.0f %.0f %.0f %.0f (c0 %ux%u, SHRINKS)\n",
+                                     pass_id, v.originX, v.originY, v.width, v.height, pass_c0w, pass_c0h);
         }
         [e setViewport:v];
         break;
@@ -1727,6 +1742,10 @@ typedef struct {
         for (uint32_t i = 0; i < count; i++) {
             strong[i] = [self bindable:U32(8 + i * 4) task:task];
             items[i] = strong[i];
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            HvObject *xo = [self object:U32(8 + i * 4) task:task];
+            if (xo && xo->surface && (xo->surface->surface_w >= 2048 || xo->surface->surface_h >= 2048)) pass_wp = YES;
         }
         [e setVertexTextures:items withRange:NSMakeRange(index, count)];
         break;
@@ -2093,6 +2112,8 @@ typedef struct {
         MTLSize size;
         MTLOrigin origin;
         memcpy(&size, r.p + 0x20, sizeof size), memcpy(&origin, r.p + 0x38, sizeof origin);
+        if (t.width >= 1500) { static int told;
+            if (told++ < 25) fprintf(stderr, "hengevm: pvg-metal: blit buffer->texture %lux%lu at %lu %lu size %lu %lu\n", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)origin.x, (unsigned long)origin.y, (unsigned long)size.width, (unsigned long)size.height); }
         [e copyFromBuffer:b sourceOffset:(NSUInteger)U64(8) sourceBytesPerRow:(NSUInteger)U64(0x10) sourceBytesPerImage:(NSUInteger)U64(0x18) sourceSize:size
                 toTexture:t destinationSlice:U16(0x50) destinationLevel:U16(0x52) destinationOrigin:origin options:(MTLBlitOption)U32(0x54)];
         break;
@@ -2119,6 +2140,8 @@ typedef struct {
         MTLOrigin from, to;
         MTLSize size;
         memcpy(&from, r.p + 8, sizeof from), memcpy(&size, r.p + 0x20, sizeof size), memcpy(&to, r.p + 0x38, sizeof to);
+        if (b.width >= 1500) { static int told;
+            if (told++ < 25) fprintf(stderr, "hengevm: pvg-metal: blit texture %lux%lu from %lu %lu size %lu %lu -> %lux%lu at %lu %lu\n", (unsigned long)a.width, (unsigned long)a.height, (unsigned long)from.x, (unsigned long)from.y, (unsigned long)size.width, (unsigned long)size.height, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)to.x, (unsigned long)to.y); }
         [e copyFromTexture:a sourceSlice:U16(0x50) sourceLevel:U16(0x52) sourceOrigin:from sourceSize:size
                  toTexture:b destinationSlice:U16(0x54) destinationLevel:U16(0x56) destinationOrigin:to];
         break;
