@@ -295,6 +295,7 @@ final class HardwareMouse {
     private var panOn = false
     private var panX: CGFloat = 0
     private var panPeak: Float = 0
+    private var panEnd: DispatchWorkItem?
     private static let panIDs: (Int32, Int32) = (6, 7)
     private static let padW: Int32 = 8134, padH: Int32 = 5206
 
