@@ -264,6 +264,17 @@ final class HardwareMouse {
     /// emulated pad, not as a wheel: macOS reads a wheel's second axis as tilt and does nothing with it, while two
     /// fingers are its own gesture — page swipe in Safari, a Space change, whatever it is set to do.
     private func scrolled(_ first: Float, _ second: Float) {
+        // A trackpad's two-finger scroll also reaches HardwareTrackpadScroll as a pan gesture, which knows both
+        // axes cleanly and moves the Mac's own trackpad fingers: while that is running, this path (whose second
+        // axis is a -0.15..+0.15 twitch that comes and goes) only stood in its way.
+        if HardwareTrackpadScroll.shared.live {
+            if scrollsLogged < 24 {
+                scrollsLogged += 1
+                HengeLog.log("input", "scroll raw (pan gesture has it): \(first), \(second)")
+            }
+            endPan()
+            return
+        }
         // GameController reports both axis states when either one changes. On a
         // Magic Keyboard it calls us twice per movement, with one stale axis in
         // each call; sending both values doubles the scroll and adds sideways drift.
@@ -345,5 +356,110 @@ final class HardwareMouse {
         guard value.isFinite else { return 0 }
         let units = Int32(min(32, (22 * scale * abs(value).squareRoot()).rounded()))
         return value < 0 ? -units : units
+    }
+}
+
+
+/// A real trackpad's two-finger scroll, the way UIKit reports it to a scroll pan gesture (MacScreenUIView hands the
+/// translation layer's apps theirs the same way). GameController's second scroll axis was no use for this: on a
+/// Magic Keyboard it reads 0 most of the time and -0.15..+0.15 in between, so a sideways swipe came out as an
+/// upward scroll with a sideways twitch. A scroll pan's translation is both fingers' travel in points, with phases.
+/// It is turned into two fingers on the Mac's emulated Magic Trackpad 2 (sensor ids 6 and 7), so macOS sees exactly
+/// what it would see from the hardware pad: a scroll in whichever direction the fingers went, with its own inertia.
+final class HardwareTrackpadScroll: NSObject {
+    static let shared = HardwareTrackpadScroll()
+    private static let ids: (Int32, Int32) = (6, 7)
+    private static let sensorW: CGFloat = 8134, sensorH: CGFloat = 5206
+    /// Sensor units per point of pan. The on-screen pad maps a whole screen to the sensor (about 6.2/pt); a
+    /// trackpad reports about a quarter of that per millimetre, so 20/pt moves the Mac's fingers about as far as
+    /// the real ones went.
+    private static let gain: CGFloat = 20
+
+    private var pan: UIPanGestureRecognizer?
+    private weak var host: UIWindow?
+    private var lastTranslation = CGPoint.zero
+    private var x: CGFloat = 0, y: CGFloat = 0
+    private var down = false
+    private var lastEvent: TimeInterval = 0
+    private var logged = 0
+
+    /// True while the pan has just been feeding the Mac: the GameController scroll path then stays out of it.
+    var live: Bool { lastEvent > 0 && ProcessInfo.processInfo.systemUptime - lastEvent < 0.6 }
+
+    func attach(to window: UIWindow) {
+        if pan != nil, host === window { return }
+        if let pan { pan.view?.removeGestureRecognizer(pan) }
+        let g = UIPanGestureRecognizer(target: self, action: #selector(fire(_:)))
+        g.allowedScrollTypesMask = .all
+        g.allowedTouchTypes = []
+        g.cancelsTouchesInView = false
+        window.addGestureRecognizer(g)
+        pan = g
+        host = window
+    }
+
+    func detach(from window: UIWindow) {
+        guard let g = pan, host === window else { return }
+        window.removeGestureRecognizer(g)
+        pan = nil
+        host = nil
+        lift()
+    }
+
+    private static func stamp() -> UInt32 { UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000) }
+
+    @objc private func fire(_ g: UIPanGestureRecognizer) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let t = g.translation(in: g.view)
+        switch g.state {
+        case .began:
+            lastTranslation = .zero
+            x = Self.sensorW / 2
+            y = Self.sensorH / 2
+            down = true
+            lastEvent = now
+            send(0)
+            lastTranslation = t
+            note("down")
+        case .changed:
+            let dx = t.x - lastTranslation.x, dy = t.y - lastTranslation.y
+            lastTranslation = t
+            guard down else { return }
+            x = min(max(x + dx * Self.gain, 0), Self.sensorW)
+            y = min(max(y + dy * Self.gain, 0), Self.sensorH)
+            lastEvent = now
+            send(1)
+            note("move dx \(Int(dx)) dy \(Int(dy)) -> \(Int(x)),\(Int(y))")
+        case .ended, .cancelled, .failed:
+            lastEvent = now
+            note("up")
+            lift()
+        default: break
+        }
+    }
+
+    private func send(_ phase: Int32) {
+        let ts = Self.stamp()
+        let py = Int32(min(max(y, 0), Self.sensorH))
+        let left = Int32(min(max(x - 320, 0), Self.sensorW)), right = Int32(min(max(x + 320, 0), Self.sensorW))
+        henge_vm_touch(Self.ids.0, phase, left, py, ts)
+        henge_vm_touch(Self.ids.1, phase, right, py, ts)
+        henge_vm_touch_frame(ts)
+    }
+
+    /// The fingers come up: what ends the scroll in the Mac, which then carries it on with its own inertia.
+    private func lift() {
+        guard down else { return }
+        down = false
+        let ts = Self.stamp()
+        henge_vm_touch(Self.ids.0, 2, 0, 0, ts)
+        henge_vm_touch(Self.ids.1, 2, 0, 0, ts)
+        henge_vm_touch_frame(ts)
+    }
+
+    private func note(_ s: String) {
+        guard logged < 40 else { return }
+        logged += 1
+        HengeLog.log("input", "trackpad scroll: \(s)")
     }
 }
