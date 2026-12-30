@@ -30,12 +30,20 @@ int hv_legacy_vmm_match(const uint8_t *code, size_t size) {
 /* proc's adjacent command_t[17] and proc_name_t[33] fields at the measured kernel profile's offset.
    Unknown layouts and processes are refused, and the caller keeps the truthful answer. */
 int hv_legacy_vmm_process_name_at(const uint8_t *proc, size_t size, size_t off, char name[33]) {
-    if (off != 0x5ccu && off != 0x5bcu) return 0; /* measured layouts only */
-    if (!proc || !name || size < off + 17 + 33) return 0;
-    const uint8_t *full = proc + off + 17, *end = memchr(full, 0, 33);
-    if (!end || end == full) return 0;
-    size_t n = (size_t)(end - full), short_n = n < 16 ? n : 16;
-    if (memcmp(proc + off, full, short_n) || proc[off + short_n]) return 0;
+    if (!proc || !name || off > size || size - off < 17u + 33u) return 0;
+    const uint8_t *comm = proc + off, *full = comm + 17;
+    const uint8_t *ce = memchr(comm, 0, 17);
+    if (!ce || ce == comm) return 0;
+    for (const uint8_t *q = ce; q < comm + 17; q++)
+        if (*q) return 0; /* command_t is zero filled after its string */
+    size_t cn = (size_t)(ce - comm);
+    const uint8_t *fe = memchr(full, 0, 33);
+    if (!fe || fe == full) return 0;
+    for (const uint8_t *q = fe; q < full + 33; q++)
+        if (*q) return 0; /* proc_name_t is zero filled after its string */
+    size_t n = (size_t)(fe - full), short_n = n < 16 ? n : 16;
+    if (cn != short_n) return 0; /* command_t keeps exactly the first 16 bytes of the name */
+    if (memcmp(comm, full, cn)) return 0;
     for (size_t i = 0; i < n; i++)
         if (!((full[i] >= 'A' && full[i] <= 'Z') || (full[i] >= 'a' && full[i] <= 'z') ||
               (full[i] >= '0' && full[i] <= '9') || full[i] == ' ' || full[i] == '.' ||
@@ -46,30 +54,13 @@ int hv_legacy_vmm_process_name_at(const uint8_t *proc, size_t size, size_t off, 
 }
 
 int hv_legacy_vmm_find_comm(const uint8_t *proc, size_t size, size_t *off, char name[33]) {
-    if (!proc || !name || !off || size < 17 + 33) return 0;
-    for (size_t at = 0; at + 17 + 33 <= size; at++) {
-        const uint8_t *comm = proc + at, *full = proc + at + 17;
-        const uint8_t *ce = memchr(comm, 0, 17);
-        if (!ce || ce == comm) continue;
-        size_t cn = (size_t)(ce - comm);
-        if (cn < 2) continue;
-        const uint8_t *fe = memchr(full, 0, 33);
-        if (!fe || fe == full) continue;
-        size_t fn = (size_t)(fe - full);
-        if (fn < cn || fn > 32) continue;
-        if (at + 17 + fn >= size) continue;
-        if (memcmp(comm, full, cn)) continue;
-        if (cn < 16 && proc[at + cn] != 0) continue;
-        int ok = 1, letters = 0;
-        for (size_t i = 0; i < fn && ok; i++) {
-            uint8_t ch = full[i];
-            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) letters = 1;
-            else if (!((ch >= '0' && ch <= '9') || ch == ' ' || ch == '.' || ch == '-' || ch == '_')) ok = 0;
+    if (!proc || !name || !off || size < 17u + 33u) return 0;
+    for (size_t at = 0; at + 17u + 33u <= size; at++) {
+        if (proc[at] == 0) continue;
+        if (hv_legacy_vmm_process_name_at(proc, size, at, name)) {
+            *off = at;
+            return 1;
         }
-        if (!ok || !letters) continue;
-        memcpy(name, full, fn + 1);
-        *off = at;
-        return 1;
     }
     return 0;
 }
@@ -93,11 +84,15 @@ static const char *const allowed_names[] = {"sysctl", "henge-adi-probe", "akd", 
     /* Apple Music, TV, Podcasts and Books: sign-in and DRM playback. */
     "Music", "TV", "Podcasts", "iTunes", "Books", "MusicUI", "AMPLibraryAgent"};
 
-int hv_legacy_vmm_name_allowed(const char *name) {
-    if (!name) return 0;
+static const char *allowed_match(const char *name) {
+    if (!name) return NULL;
     for (size_t i = 0; i < sizeof allowed_names / sizeof *allowed_names; i++)
-        if (!strcmp(name, allowed_names[i])) return 1;
-    return 0;
+        if (!strcmp(name, allowed_names[i])) return allowed_names[i];
+    return NULL;
+}
+
+int hv_legacy_vmm_name_allowed(const char *name) {
+    return allowed_match(name) != NULL;
 }
 
 int hv_legacy_vmm_process(const uint8_t *proc, size_t size, const char **name) {
@@ -108,6 +103,8 @@ int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const
     if (name) *name = NULL;
     char process[33];
     if (!hv_legacy_vmm_process_name_at(proc, size, off, process)) return 0;
-    if (!hv_legacy_vmm_name_allowed(process)) return 0;
+    const char *match = allowed_match(process);
+    if (!match) return 0;
+    if (name) *name = match;
     return 1;
 }

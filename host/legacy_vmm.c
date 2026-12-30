@@ -47,7 +47,7 @@ typedef struct {
 static const LegacyKernel kernels[] = {
     {"macOS 13.6 (22G120)",
      "Darwin Kernel Version 22.6.0: Fri Sep 15 13:39:33 PDT 2023; root:xnu-8796.141.3.700.8~1/RELEASE_ARM64_VMAPPLE",
-     0x10a69cf, 0},
+     0x10a69cf, 0x5b8},
     {"macOS 14.6.1 (23G93)",
      "Darwin Kernel Version 23.6.0: Mon Jul 29 21:13:03 PDT 2024; root:xnu-10063.141.2~1/RELEASE_ARM64_VMAPPLE",
      0x11ddb3b, 0},
@@ -96,11 +96,12 @@ static void legacy_apply(HvCpu *c) {
     if (c->el == 1 && read_kernel(c, c->x[19], &proc, sizeof proc) && proc &&
         read_kernel(c, proc, fields, sizeof fields)) {
         if (comm && hv_legacy_vmm_process_name_at(fields, sizeof fields, comm, caller)) named = 1, off = comm;
-        else if (hv_legacy_vmm_process_name_at(fields, sizeof fields, 0x5cc, caller)) named = 1, off = 0x5cc;
-        else if (hv_legacy_vmm_process_name_at(fields, sizeof fields, 0x5bc, caller)) named = 1, off = 0x5bc;
         else if (hv_legacy_vmm_find_comm(fields, sizeof fields, &off, caller)) named = 1;
         if (named) {
-            if (!comm) __atomic_store_n(&c->m->compat_proc_comm, off, __ATOMIC_RELEASE);
+            if (!comm) {
+                __atomic_store_n(&c->m->compat_proc_comm, off, __ATOMIC_RELEASE);
+                fprintf(stderr, "hengevm: account compatibility: proc layout found at comm %zu (%s)\n", off, caller);
+            }
             if (hv_legacy_vmm_name_allowed(caller)) result = 0;
             pthread_mutex_lock(&scope_lock);
             unsigned i = 0;
@@ -113,14 +114,15 @@ static void legacy_apply(HvCpu *c) {
             pthread_mutex_unlock(&scope_lock);
         } else {
             pthread_mutex_lock(&scope_lock);
-            if (unnamed_count++ < 2)
-                fprintf(stderr, "hengevm: account compatibility: VMM read from proc %llx, name not found (comm %zu)\n",
-                        (unsigned long long)proc, comm);
+            if (unnamed_count++ < 8)
+                fprintf(stderr, "hengevm: account compatibility: VMM read from proc %llx, name not found "
+                        "(comm %zu, bytes %02x %02x %02x %02x)\n",
+                        (unsigned long long)proc, comm, fields[0x5b8], fields[0x5b9], fields[0x5ba], fields[0x5bb]);
             pthread_mutex_unlock(&scope_lock);
         }
     } else {
         pthread_mutex_lock(&scope_lock);
-        if (unnamed_count++ < 2)
+        if (unnamed_count++ < 8)
             fprintf(stderr, "hengevm: account compatibility: VMM read not from a kernel context (el %d, x19 %llx)\n",
                     c->el, (unsigned long long)c->x[19]);
         pthread_mutex_unlock(&scope_lock);
