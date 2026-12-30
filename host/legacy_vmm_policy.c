@@ -45,36 +45,69 @@ int hv_legacy_vmm_process_name_at(const uint8_t *proc, size_t size, size_t off, 
     return 1;
 }
 
+int hv_legacy_vmm_find_comm(const uint8_t *proc, size_t size, size_t *off, char name[33]) {
+    if (!proc || !name || !off || size < 17 + 33) return 0;
+    for (size_t at = 0; at + 17 + 33 <= size; at++) {
+        const uint8_t *comm = proc + at, *full = proc + at + 17;
+        const uint8_t *ce = memchr(comm, 0, 17);
+        if (!ce || ce == comm) continue;
+        size_t cn = (size_t)(ce - comm);
+        if (cn < 2) continue;
+        const uint8_t *fe = memchr(full, 0, 33);
+        if (!fe || fe == full) continue;
+        size_t fn = (size_t)(fe - full);
+        if (fn < cn || fn > 32) continue;
+        if (at + 17 + fn >= size) continue;
+        if (memcmp(comm, full, cn)) continue;
+        if (cn < 16 && proc[at + cn] != 0) continue;
+        int ok = 1, letters = 0;
+        for (size_t i = 0; i < fn && ok; i++) {
+            uint8_t ch = full[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) letters = 1;
+            else if (!((ch >= '0' && ch <= '9') || ch == ' ' || ch == '.' || ch == '-' || ch == '_')) ok = 0;
+        }
+        if (!ok || !letters) continue;
+        memcpy(name, full, fn + 1);
+        *off = at;
+        return 1;
+    }
+    return 0;
+}
+
+/* The processes that choose an identity route for Apple's account and cloud services. Display,
+   Bluetooth, kernel and software-update callers keep the virtual machine's own answer. */
+static const char *const allowed_names[] = {"sysctl", "henge-adi-probe", "akd", "adid",
+    "accountsd", "appleaccountd", "amsaccountsd", "storeaccountd", "System Settings",
+    "AppleIDSettings", "AKFollowUpExtension", "AAUIFollowUpExtension",
+    "AAUIFollowUpExtension_macOS", "iCloudNotificationAgent", "AppSSODaemon",
+    "AuthenticationServicesAgent", "identityservicesd", "apsd",
+    /* Purchase and device-activation helpers also choose an identity route. */
+    "App Store", "appstoreagent", "storekitd", "storedownloadd", "storeassetd",
+    "storeuid", "commerce", "mobileactivationd", "fairplaydeviceidentityd",
+    "Messages", "FaceTime", "imagent", "IMDPersistenceAgent", "imtransferagent",
+    /* Cloud data, Find My, and encrypted-account services. */
+    "cloudd", "bird", "CloudKeychainProxy", "TrustedPeersHelper", "securityd",
+    "cdpd", "secd", "Passwords", "com.apple.sbd", "dataaccessd",
+    "FindMy", "findmydeviced", "fmfd", "searchpartyd",
+    "contactsd", "remindd", "CalendarAgent", "Notes", "cloudphotod", "photolibraryd",
+    /* Apple Music, TV, Podcasts and Books: sign-in and DRM playback. */
+    "Music", "TV", "Podcasts", "iTunes", "Books", "MusicUI", "AMPLibraryAgent"};
+
+int hv_legacy_vmm_name_allowed(const char *name) {
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof allowed_names / sizeof *allowed_names; i++)
+        if (!strcmp(name, allowed_names[i])) return 1;
+    return 0;
+}
+
 int hv_legacy_vmm_process(const uint8_t *proc, size_t size, const char **name) {
     return hv_legacy_vmm_process_at(proc, size, HV_LEGACY_PROC_COMM, name);
 }
 
 int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const char **name) {
-    /* The processes that choose an identity route for Apple's account and cloud services. Display,
-       Bluetooth, kernel and software-update callers keep the virtual machine's own answer. */
-    static const char *const names[] = {"sysctl", "henge-adi-probe", "akd", "adid",
-        "accountsd", "appleaccountd", "amsaccountsd", "storeaccountd", "System Settings",
-        "AppleIDSettings", "AKFollowUpExtension", "AAUIFollowUpExtension",
-        "AAUIFollowUpExtension_macOS", "iCloudNotificationAgent", "AppSSODaemon",
-        "AuthenticationServicesAgent", "identityservicesd", "apsd",
-        /* Purchase and device-activation helpers also choose an identity route. */
-        "App Store", "appstoreagent", "storekitd", "storedownloadd", "storeassetd",
-        "storeuid", "commerce", "mobileactivationd", "fairplaydeviceidentityd",
-        "Messages", "FaceTime", "imagent", "IMDPersistenceAgent", "imtransferagent",
-        /* Cloud data, Find My, and encrypted-account services. */
-        "cloudd", "bird", "CloudKeychainProxy", "TrustedPeersHelper", "securityd",
-        "cdpd", "secd", "Passwords", "com.apple.sbd", "dataaccessd",
-        "FindMy", "findmydeviced", "fmfd", "searchpartyd",
-        "contactsd", "remindd", "CalendarAgent", "Notes", "cloudphotod", "photolibraryd",
-        /* Apple Music, TV, Podcasts and Books: sign-in and DRM playback. */
-        "Music", "TV", "Podcasts", "iTunes", "Books", "MusicUI", "AMPLibraryAgent"};
     if (name) *name = NULL;
     char process[33];
     if (!hv_legacy_vmm_process_name_at(proc, size, off, process)) return 0;
-    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        if (!strcmp(process, names[i])) {
-            if (name) *name = names[i];
-            return 1;
-        }
-    return 0;
+    if (!hv_legacy_vmm_name_allowed(process)) return 0;
+    return 1;
 }

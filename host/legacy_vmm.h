@@ -22,6 +22,11 @@ struct HvMachine;
 int hv_legacy_vmm_match(const uint8_t *code, size_t size);
 /* The process name at the measured layout, "command" and full name agreeing. */
 int hv_legacy_vmm_process_name_at(const uint8_t *proc, size_t size, size_t comm, char name[33]);
+/* Finds the adjacent command_t[17] + proc_name_t[33] pair anywhere in the struct, for kernels
+   whose layout is not in the table. Returns 1 and the offset and name on a match. */
+int hv_legacy_vmm_find_comm(const uint8_t *proc, size_t size, size_t *off, char name[33]);
+/* 1 if name is one of the processes the policy routes. */
+int hv_legacy_vmm_name_allowed(const char *name);
 /* The name if that process is one the policy routes, and the list's own spelling of it. */
 int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t comm, const char **name);
 int hv_legacy_vmm_process(const uint8_t *proc, size_t size, const char **name);

@@ -45,6 +45,12 @@ typedef struct {
 } LegacyKernel;
 
 static const LegacyKernel kernels[] = {
+    {"macOS 13.6 (22G120)",
+     "Darwin Kernel Version 22.6.0: Fri Sep 15 13:39:33 PDT 2023; root:xnu-8796.141.3.700.8~1/RELEASE_ARM64_VMAPPLE",
+     0x10a69cf, 0},
+    {"macOS 14.6.1 (23G93)",
+     "Darwin Kernel Version 23.6.0: Mon Jul 29 21:13:03 PDT 2024; root:xnu-10063.141.2~1/RELEASE_ARM64_VMAPPLE",
+     0x11ddb3b, 0},
     {"macOS 15.6.1 (24G90)",
      "Darwin Kernel Version 24.6.0: Mon Jul 14 11:30:18 PDT 2025; root:xnu-11417.140.69~1/RELEASE_ARM64_VMAPPLE",
      0x138e9c3, 0x5cc},
@@ -70,36 +76,81 @@ static const LegacyKernel *verified_kernel(HvCpu *c, uint64_t va) {
     return NULL;
 }
 
-/* One line per process the policy answers for, so a field log shows what it reached. */
+/* One line per distinct process that reads the VMM sysctl, whitelisted or not, so a field
+   log shows exactly what reached the handler. */
 static pthread_mutex_t scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static char scope_names[64][33];
 static unsigned scope_count;
+static unsigned unnamed_count;
 
 /* The instruction: CSET w8, ne after CMP w8, #0. Every other register, flag, memory and SYSCTL_OUT
    effect stays as it was, including callers the policy does not route. */
 static void legacy_apply(HvCpu *c) {
     unsigned result = (c->nzcv & (1u << 30)) == 0;
     uint64_t proc = 0;
-    uint8_t fields[HV_LEGACY_PROC_COMM + 17 + 33];
+    uint8_t fields[0x800];
     size_t comm = __atomic_load_n(&c->m->compat_proc_comm, __ATOMIC_ACQUIRE);
-    if (c->el == 1 && comm && read_kernel(c, c->x[19], &proc, sizeof proc) && proc &&
+    char caller[33] = "";
+    size_t off = 0;
+    int named = 0;
+    if (c->el == 1 && read_kernel(c, c->x[19], &proc, sizeof proc) && proc &&
         read_kernel(c, proc, fields, sizeof fields)) {
-        const char *name = NULL;
-        if (hv_legacy_vmm_process_at(fields, sizeof fields, comm, &name)) result = 0;
-        char caller[33];
-        if (hv_legacy_vmm_process_name_at(fields, sizeof fields, comm, caller)) {
+        if (comm && hv_legacy_vmm_process_name_at(fields, sizeof fields, comm, caller)) named = 1, off = comm;
+        else if (hv_legacy_vmm_process_name_at(fields, sizeof fields, 0x5cc, caller)) named = 1, off = 0x5cc;
+        else if (hv_legacy_vmm_process_name_at(fields, sizeof fields, 0x5bc, caller)) named = 1, off = 0x5bc;
+        else if (hv_legacy_vmm_find_comm(fields, sizeof fields, &off, caller)) named = 1;
+        if (named) {
+            if (!comm) __atomic_store_n(&c->m->compat_proc_comm, off, __ATOMIC_RELEASE);
+            if (hv_legacy_vmm_name_allowed(caller)) result = 0;
             pthread_mutex_lock(&scope_lock);
             unsigned i = 0;
             for (; i < scope_count; i++)
                 if (!strcmp(caller, scope_names[i])) break;
             if (i == scope_count && i < sizeof scope_names / sizeof *scope_names) {
                 memcpy(scope_names[scope_count++], caller, strlen(caller) + 1);
-                fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u\n", caller, result);
+                fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u (comm %zu)\n", caller, result, off);
             }
             pthread_mutex_unlock(&scope_lock);
+        } else {
+            pthread_mutex_lock(&scope_lock);
+            if (unnamed_count++ < 2)
+                fprintf(stderr, "hengevm: account compatibility: VMM read from proc %llx, name not found (comm %zu)\n",
+                        (unsigned long long)proc, comm);
+            pthread_mutex_unlock(&scope_lock);
         }
+    } else {
+        pthread_mutex_lock(&scope_lock);
+        if (unnamed_count++ < 2)
+            fprintf(stderr, "hengevm: account compatibility: VMM read not from a kernel context (el %d, x19 %llx)\n",
+                    c->el, (unsigned long long)c->x[19]);
+        pthread_mutex_unlock(&scope_lock);
     }
     c->x[8] = result;
+}
+
+/* Finds the kernel's own Darwin version string below the handler (it sits in the kernel's text a
+   few tens of MB back), so an unlisted build still gets an exact name in the log. */
+static int find_darwin_version(HvCpu *c, uint64_t handler_base, char out[160], uint64_t *delta) {
+    static const char needle[] = "Darwin Kernel Version ";
+    uint8_t page[0x4000];
+    uint64_t start = handler_base & ~0x3fffull;
+    for (uint64_t back = 0; back < 0x6000000ull; back += 0x4000) {
+        if (start < back + 0x4000) break;
+        uint64_t va = start - back;
+        if (va >> 40 != 0xfffffe) break;
+        if (!read_kernel(c, va, page, sizeof page)) continue;
+        for (size_t i = 0; i + sizeof needle < sizeof page; i++) {
+            if (!memcmp(page + i, needle, sizeof needle - 1)) {
+                size_t n = 0;
+                while (i + n < sizeof page && n < 150 && page[i + n] >= 32 && page[i + n] < 127) n++;
+                memcpy(out, page + i, n);
+                out[n] = 0;
+                *delta = handler_base - (va + i);
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* Every distinct CSET site translated in EL1 before the handler is identified is recorded once,
@@ -168,14 +219,28 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
         if (!kernel) {
             /* The exact prologue shape is a build fingerprint; if the code still resolves
                "vmm-present" through its own ADRP/ADD pair it is the same sysctl handler from a
-               slightly different build. Record it loudly and use this profile's proc layout. */
-            char version[96] = "";
-            if (va >= kernels[0].version_delta)
-                read_kernel(cpu, va - kernels[0].version_delta, version, sizeof version - 1);
+               build the table does not list (a macOS point update, for instance). Accept it,
+               find its build from its own Darwin string, and find the process layout at runtime. */
+            char version[160] = "";
+            uint64_t delta = 0;
+            int have_version = find_darwin_version(cpu, va, version, &delta);
+            for (size_t k = 0; k < sizeof kernels / sizeof *kernels; k++) {
+                size_t n = strlen(kernels[k].version) + 1;
+                if (va >= kernels[k].version_delta && read_kernel(cpu, va - kernels[k].version_delta, version, sizeof version - 1)) {
+                    version[sizeof version - 1] = 0;
+                    if (!strncmp(version, kernels[k].version, n - 1)) { kernel = &kernels[k]; break; }
+                }
+            }
             fprintf(stderr, "hengevm: account compatibility: VMM handler at %llx accepted by its "
-                    "vmm-present reference (shape %d, version \"%.80s\")\n",
-                    (unsigned long long)pc, shape, version);
-            kernel = &kernels[0];
+                    "vmm-present reference (shape %d, scanned delta %llx, version \"%.120s\")\n",
+                    (unsigned long long)pc, shape, (unsigned long long)delta, have_version ? version : "");
+            if (!kernel) {
+                __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
+                if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
+                    fprintf(stderr, "hengevm: account compatibility: VMM answer in use for an unlisted build; "
+                            "process layout will be found at runtime\n");
+                return 1;
+            }
         }
         __atomic_store_n(&m->compat_proc_comm, kernel->proc_comm, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
